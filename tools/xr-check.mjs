@@ -1,27 +1,10 @@
-// Quest 3 を模した環境（IWER）で、素手の操作を通しで確かめる。
+// 素手の操作を通しで確かめる。
 // 使い方: npm run dev を動かしたまま node tools/xr-check.mjs [画面の保存先]
-// playwright が / から読める環境（Claude Code のクラウド環境など）で動かす。
-import { createRequire } from 'module';
-import fs from 'fs';
-const { chromium } = createRequire('/')('playwright');
-const S = process.argv[2] ?? '.';
-const iwer = new URL('../node_modules/iwer/build/iwer.js', import.meta.url);
-let failed = 0;
-const b = await chromium.launch({args:['--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader']});
-const p = await b.newPage({viewport:{width:900,height:480}});
-p.on('console',m=>['error','warning'].includes(m.type())&&!m.text().includes('Driver')&&console.log('['+m.type()+']',m.text().slice(0,500)));
-p.on('pageerror',e=>console.log('PAGEERR',e.message));
-await p.addInitScript({content: fs.readFileSync(iwer,'utf8') + `
-;window.xrd = new IWER.XRDevice(IWER.metaQuest3); xrd.installRuntime({forceInstall:true}); xrd.stereoEnabled=false; xrd.ipd=0.063;`});
-await p.goto('http://localhost:5173/?debug');
-await p.waitForFunction(()=>!document.getElementById('vr').disabled,null,{timeout:20000});
+import { p, S, ev, wait, ok, done } from './xr-env.mjs';
 await p.evaluate(()=>{xrd.primaryInputMode='hand'; xrd.position.set(0,1.62,0); 
   xrd.hands.left.position.set(-0.25,1.0,-0.2); xrd.hands.right.position.set(0.25,1.0,-0.2);});
 await p.click('#vr');
 await p.waitForTimeout(2500);
-const ev=(f,...a)=>p.evaluate(f,...a);
-const wait=(ms)=>p.waitForTimeout(ms);
-const ok=(n,c,d='')=>{ if(!c) failed++; console.log((c?'OK   ':'FAIL ')+n,d); };
 // 握る位置が目標に来るまで手を動かす
 const put=async(side,t,key='grip')=>{ for(let i=0;i<3;i++){ await ev(([side,t,key])=>{const i=app.hands.states.findIndex(h=>h.side===side);const h=app.hands.states[i];const q=xrd.hands[side].position; q.set(q.x+t[0]-h[key].x,q.y+t[1]-h[key].y,q.z+t[2]-h[key].z);},[side,t,key]); await wait(160);} };
 const pinch=async(side,v)=>{await ev(([s,v])=>{xrd.hands[s].poseId=v?'pinch':'default';xrd.hands[s].updatePinchValue(v)},[side,v]);await wait(260);};
@@ -71,5 +54,4 @@ const y0=await ev(()=>app.rig.position.y);
 for(let i=0;i<10;i++){await ev(()=>{xrd.hands.right.position.y-=0.05});await wait(150);}
 const y1=await ev(()=>app.rig.position.y); ok('梯子を引くと体が上がる', y1-y0>.35, (y1-y0).toFixed(2)+'m'); 
 await pinch('right',0); await wait(900); ok('離すと床へ戻る', Math.abs(await ev(()=>app.rig.position.y)-7.5)<.03);
-await b.close();
-process.exit(failed ? 1 : 0);
+await done();

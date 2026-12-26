@@ -90,7 +90,7 @@ export function createMenu(h: MenuHost): PaintFn {
       }
       ROLES.forEach((r, i) => add({ x: 24, y: 480 + i * 112, w: 852, h: 100, label: crew.role === r.id ? `${r.name}（憑依中）` : r.name, note: r.note, active: crew.role === r.id, on: () => h.possess(r.id) }));
       LATER.forEach((n, i) => add({ x: 24 + (i % 3) * 286, y: 828 + Math.floor(i / 3) * 82, w: 276, h: 72, label: `${n}（準備中）`, size: 28, disabled: true, on: () => {} }));
-      text('近くの乗組員は、指さしてつまむと憑依できます', 34, 206, 30);
+      text('近くの乗組員は、指してトリガー（素手はつまむ）で憑依', 34, 206, 30);
       text('遠くの乗組員は、下の名前から選びます', 34, 248, 30);
     } else if (tab === 2) {
       text('海の荒れ方', 34, 206);

@@ -21,7 +21,7 @@ async function main(): Promise<void> {
   const ok = (await navigator.xr?.isSessionSupported('immersive-vr').catch(() => false)) ?? false;
   vr.disabled = !ok;
   msg.textContent = ok
-    ? 'コントローラーを置き、素手で操作します。'
+    ? 'コントローラーでも素手でも操作できます。'
     : 'この端末ではVRを開始できません。Quest 3 / 3S のブラウザで開くとVRで遊べます。';
   const enter = async (xr: boolean) => {
     void app.audio.start();

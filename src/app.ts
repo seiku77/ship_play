@@ -14,6 +14,8 @@ import { type Grabbable, LeverGrab, RailGrab, WheelGrab } from './xr/grab';
 import { createHandState, type HandState, XRHands } from './xr/hands';
 
 const STEP = 1 / 60;
+const HINT_MS = 21000;
+const SNAP_TURN = Math.PI / 6;
 const UP = new THREE.Vector3(0, 1, 0);
 
 type Target =
@@ -56,6 +58,12 @@ export class App {
   private wasPinching = new Map<number, boolean>();
   private wasClosed = new Map<number, boolean>();
   private panelHand: HandState | null = null;
+  /** コントローラーのボタンで出したパネル。体に対する位置で持ち、移動しても付いてくる */
+  private panelFloat: THREE.Matrix4 | null = null;
+  /** パネルを指しているコントローラーと、当たっている点 */
+  private pointing = new Map<number, THREE.Vector3>();
+  private pointer = 1;
+  private turned = false;
   private palmFor = 0;
   private acc = 0;
   private envTimer = 0;
@@ -112,7 +120,10 @@ export class App {
       possess: (r) => this.possess(r), recenter: () => this.goToStation(this.crew.role),
       eyeOffset: (d) => { this.eye = THREE.MathUtils.clamp(this.eye + d, -0.4, 0.7); this.rig.position.y = this.floorY + this.eye; },
       changed: (w) => this.applySettings(w), hoverNote: () => this.panel.hoverNote,
-    }), () => this.audio.tap());
+    }), () => {
+      this.audio.tap();
+      this.hands.states[this.pointer].pulse(0.35, 18);
+    });
     this.scene.add(this.panel.mesh, this.subtitle.mesh, this.tip.mesh, this.targetLabel.mesh);
 
     const ringMat = new THREE.MeshBasicMaterial({ color: 0xf3c04a, transparent: true, opacity: 0.9, depthTest: false });
@@ -135,10 +146,14 @@ export class App {
     this.scene.add(m.group);
     this.instruments = new Instruments(m.group, m.layout);
     const l = m.layout;
-    this.wheel = new WheelGrab(m.wheel, l.parts.wheel.r, () => this.audio.click());
+    this.wheel = new WheelGrab(m.wheel, l.parts.wheel.r, () => {
+      this.audio.click();
+      this.pulse(this.wheel, 0.3, 14);
+    });
     const start = 6;
     this.levers = m.levers.map((g, i) => new LeverGrab(g, start, (n) => {
       this.audio.click(1.4);
+      this.pulse(this.levers[i], 0.7, 35);
       this.crew.telegraphMoved(i as 0 | 1, n);
     })) as [LeverGrab, LeverGrab];
     this.crew.bind(this.wheel, this.levers);
@@ -184,13 +199,14 @@ export class App {
     await this.renderer.xr.setSession(session);
     this.renderer.xr.setFoveation(beauty ? 0.4 : 1);
     this.panel.mesh.visible = false;
+    this.panelFloat = null;
     this.camera.near = 0.05;
     // 頭の位置が取れるまで数フレーム待ってから、持ち場に立たせる
     let n = 0;
     const settle = (_: number) => {
       if (++n > 8) {
         this.goToStation(this.crew.role);
-        this.hintUntil = performance.now() + 14000;
+        this.hintUntil = performance.now() + HINT_MS;
       } else session.requestAnimationFrame(settle);
     };
     session.requestAnimationFrame(settle);
@@ -357,6 +373,10 @@ export class App {
     this.grabs.delete(id);
     g.end(this.allHands().find((h) => h.id === id)!);
   }
+  /** その部品を握っている手を振動させる */
+  private pulse(g: Grabbable, strength: number, ms: number): void {
+    for (const h of this.hands.states) if (this.grabs.get(h.id) === g) h.pulse(strength, ms);
+  }
   private allHands(): HandState[] {
     return [...this.hands.states, this.mouse];
   }
@@ -377,6 +397,21 @@ export class App {
       return;
     }
     const ray = new THREE.Ray(h.rayOrigin, h.rayDir);
+    // 0. コントローラーは、パネルを指していればそちらを先に扱う
+    if (h.controller && this.panel.mesh.visible) {
+      const other = [...this.pointing.keys()].some((id) => id !== h.id);
+      if (pinched) this.pointer = h.id;
+      // 両手で指しているときは、最後に押した手だけが効く
+      const t = other && this.pointer !== h.id ? null : this.panel.ray(ray, pinched);
+      if (t !== null) {
+        this.pointer = h.id;
+        this.pointing.clear();
+        if (this.panel.mesh.visible) this.pointing.set(h.id, ray.at(t, new THREE.Vector3()));
+        this.aiming.delete(h.id);
+        return;
+      }
+      if (this.pointing.delete(h.id)) this.panel.clearHover();
+    }
     // 1. 近くの部品をつかむ
     if (closedNow) {
       let best: Grabbable | null = null;
@@ -396,11 +431,12 @@ export class App {
         best.start(h);
         this.grabs.set(h.id, best);
         this.audio.click(1.2);
+        h.pulse(0.5, 25);
         return;
       }
     }
     // 2. 操作パネル。出している側の手では操作しない
-    if (this.panel.mesh.visible && h !== this.panelHand) {
+    if (this.panel.mesh.visible && h !== this.panelHand && !h.controller) {
       if (!h.virtual && this.panel.poke(h.id, h.indexTip)) return;
       if (h.virtual || h.pinching || pinched) {
         if (this.panel.ray(ray, pinched) !== null) {
@@ -421,15 +457,18 @@ export class App {
     }
   }
 
+  private setBeam(from: THREE.Vector3, to: THREE.Vector3): void {
+    const pos = this.beam.geometry.getAttribute('position') as THREE.BufferAttribute;
+    pos.setXYZ(0, from.x, from.y, from.z);
+    pos.setXYZ(1, to.x, to.y, to.z);
+    pos.needsUpdate = true;
+  }
   private showAim(): void {
     let shown = false;
     for (const [id, t] of this.aiming) {
       const h = this.allHands().find((x) => x.id === id)!;
-      const pos = this.beam.geometry.getAttribute('position') as THREE.BufferAttribute;
       const to = t ? (t.kind === 'crew' ? t.at.clone().setY(t.at.y + 1.1) : t.at) : h.rayOrigin.clone().addScaledVector(h.rayDir, 2.5);
-      pos.setXYZ(0, h.rayOrigin.x, h.rayOrigin.y, h.rayOrigin.z);
-      pos.setXYZ(1, to.x, to.y, to.z);
-      pos.needsUpdate = true;
+      this.setBeam(h.rayOrigin, to);
       this.beam.visible = !h.virtual;
       this.marker.visible = !!t;
       if (t) {
@@ -443,7 +482,11 @@ export class App {
       shown = true;
       if (t) break;
     }
-    if (!shown) this.beam.visible = false;
+    if (!shown) {
+      const [hit] = this.pointing;
+      this.beam.visible = !!hit;
+      if (hit) this.setBeam(this.hands.states[hit[0]].rayOrigin, hit[1]);
+    }
     if (!shown || ![...this.aiming.values()].some(Boolean)) {
       this.marker.visible = false;
       this.targetLabel.mesh.visible = false;
@@ -473,10 +516,41 @@ export class App {
       return;
     }
     const head = this.headPos();
+    const pads = this.hands.states.filter((h) => h.controller && h.tracked);
+    const pressed = pads.find((h) => h.menu);
+    if (pressed) {
+      const open = !this.panel.mesh.visible;
+      this.panelHand = null;
+      this.panelFloat = open ? this.floatAhead(head) : null;
+      this.panel.mesh.visible = open;
+      this.panel.clearHover();
+      this.panel.invalidate();
+      this.pointing.clear();
+      this.audio.tap();
+      pressed.pulse(0.35, 18);
+    }
+    if (this.panelFloat) {
+      const m = this.panel.mesh;
+      const place = () => this.panelFloat!.clone().premultiply(this.rig.matrixWorld).decompose(m.position, m.quaternion, m.scale);
+      this.rig.updateMatrixWorld();
+      place();
+      // 部屋の中を実際に歩いて離れたら、目の前へ出し直す
+      if (m.position.distanceTo(head) > 1.1) {
+        this.panelFloat = this.floatAhead(head);
+        place();
+      }
+      // コントローラーを置いたら閉じ、素手の操作へ戻す
+      if (!this.hands.states.some((h) => h.controller)) {
+        this.panelFloat = null;
+        m.visible = false;
+        this.pointing.clear();
+      }
+      return;
+    }
     const facing = (h: HandState) => {
       const to = head.clone().sub(h.wrist);
       const d = to.length();
-      return h.tracked && !h.closed && !this.grabs.has(h.id) && d < 0.75 ? h.palm.dot(to.divideScalar(d)) : -1;
+      return h.tracked && !h.controller && !h.closed && !this.grabs.has(h.id) && d < 0.75 ? h.palm.dot(to.divideScalar(d)) : -1;
     };
     if (this.panelHand) {
       const h = this.panelHand;
@@ -502,6 +576,14 @@ export class App {
       }
     }
   }
+  /** 顔の正面、少し下にパネルを置く。体（rig）から見た位置で返す */
+  private floatAhead(head: THREE.Vector3): THREE.Matrix4 {
+    const f = new THREE.Vector3(0, 0, -1).applyQuaternion(this.camera.getWorldQuaternion(new THREE.Quaternion())).setY(0).normalize();
+    const at = head.clone().addScaledVector(f, 0.55).add(new THREE.Vector3(0, -0.14, 0));
+    const world = new THREE.Matrix4().lookAt(head, at, UP).setPosition(at);
+    this.rig.updateMatrixWorld();
+    return world.premultiply(this.rig.matrixWorld.clone().invert());
+  }
   private placePanel(h: HandState, head: THREE.Vector3, k: number): void {
     const m = this.panel.mesh;
     const right = new THREE.Vector3().subVectors(head, h.wrist).cross(UP).normalize().negate();
@@ -524,22 +606,45 @@ export class App {
     this.pcPitch = THREE.MathUtils.clamp(relative ? this.pcPitch + pitch : pitch, -1.45, 1.45);
     this.camera.rotation.set(this.pcPitch, this.pcYaw, 0, 'YXZ');
   }
-  /** PC の歩行。床の外へは出ない */
+  /** PC と左スティックの歩行。床の外へは出ない */
   walk(forward: number, right: number, dt: number): void {
-    const y = this.rig.rotation.y + this.pcYaw;
+    const face = new THREE.Vector3(0, 0, -1).applyQuaternion(this.camera.quaternion);
+    const y = this.rig.rotation.y + Math.atan2(-face.x, -face.z);
     const v = 1.7 * dt;
     const dx = (-Math.sin(y) * forward + Math.cos(y) * right) * v;
     const dz = (-Math.cos(y) * forward - Math.sin(y) * right) * v;
     const h = this.headPos();
     const ok = (x: number, z: number) => this.walkable(x, z, this.floorY);
     if (!ok(h.x, h.z)) {
-      // 持ち場の立ち位置が障害物の縁にかかっていても抜け出せるようにする
+      // 障害物の縁に立っているときや、体が壁の外へ出たときは、床へ戻る向きにだけ動ける
+      const len = Math.hypot(dx, dz) || 1;
+      if (![0.15, 0.3, 0.45, 0.6, 0.8].some((k) => ok(h.x + (dx / len) * k, h.z + (dz / len) * k))) return;
       this.rig.position.x += dx;
       this.rig.position.z += dz;
       return;
     }
     if (ok(h.x + dx, h.z)) this.rig.position.x += dx;
     if (ok(this.headPos().x, h.z + dz)) this.rig.position.z += dz;
+  }
+
+  /** 左スティックで歩き、右スティックで向きを 30 度ずつ変える */
+  private updateSticks(dt: number): void {
+    // 移動の暗転中や、何かを握っている間は動かさない
+    if (this.climbing || this.grabs.size || this.fadeState.run) return;
+    let turn = 0;
+    for (const h of this.hands.states) {
+      if (!h.controller || !h.tracked) continue;
+      if (h.side === 'left') {
+        if (h.stick.x || h.stick.y) this.walk(-h.stick.y, h.stick.x, dt);
+      } else turn = h.stick.x;
+    }
+    if (Math.abs(turn) < 0.4) this.turned = false;
+    else if (Math.abs(turn) > 0.7 && !this.turned) {
+      this.turned = true;
+      const at = this.headPos().setY(this.floorY);
+      this.rig.rotation.y -= Math.sign(turn) * SNAP_TURN;
+      this.placeAt(at);
+    }
   }
 
   /** 梯子や手すりを離したら、近い床へ降ろす */
@@ -575,6 +680,7 @@ export class App {
       this.crew.step(STEP);
       this.motion.step(this.waves, this.crew.ship, STEP);
     }
+    this.updateSticks(dt);
     this.updatePanel(dt);
     for (const h of this.hands.states) this.updateHand(h);
     this.updateHand(this.mouse);
@@ -640,8 +746,13 @@ export class App {
     const c = this.crew.caption;
     if (this.settings.subtitles && c) lines.push({ text: `${c.who}「${c.text}」`, px: 50 });
     if (performance.now() < this.hintUntil) {
-      const seen = this.hands.states.some((h) => h.tracked);
-      lines.push({ text: seen ? '手のひらを顔に向けると、号令のパネルが開きます' : 'コントローラーを置いて、両手を前に出してください', px: 38, color: '#ffe9b0' });
+      const seen = this.hands.states.filter((h) => h.tracked);
+      const step = Math.min(2, Math.floor((1 - (this.hintUntil - performance.now()) / HINT_MS) * 3));
+      const text = !seen.length ? 'コントローラーを持つか、素手を前に出してください'
+        : seen.some((h) => h.controller)
+          ? ['A・B・X・Y ボタンで、号令のパネルが開きます', 'トリガーで決定と移動、グリップで舵輪や梯子を握ります', '左スティックで歩き、右スティックで向きを変えます'][step]
+          : '手のひらを顔に向けると、号令のパネルが開きます';
+      lines.push({ text, px: 38, color: '#ffe9b0' });
     }
     if (this.settings.notes && this.crew.guide) lines.push({ text: this.crew.guide, px: 38, color: '#ffe9b0' });
     this.subtitle.set(lines);
@@ -649,7 +760,7 @@ export class App {
     if (sub.visible) {
       const flat = f.clone().setY(0).normalize();
       const at = xr
-        ? head.clone().addScaledVector(flat, 1.25).add(new THREE.Vector3(0, -0.66, 0))
+        ? head.clone().addScaledVector(flat, 1.25).add(new THREE.Vector3(0, this.panelFloat ? -0.98 : -0.66, 0)) // 目の前のパネルに重ねない
         : head.clone().add(new THREE.Vector3(0, -0.5, -1.15).applyQuaternion(hq));
       sub.position.lerp(at, xr && sub.position.distanceTo(at) < 2 ? 1 - Math.exp(-dt * 3.5) : 1);
       if (xr) sub.quaternion.setFromRotationMatrix(new THREE.Matrix4().lookAt(head, sub.position, UP));
