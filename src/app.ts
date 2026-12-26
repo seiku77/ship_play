@@ -1,0 +1,714 @@
+import * as THREE from 'three';
+import { ShipAudio } from './audio/audio';
+import { BridgeCrew } from './bridgeCrew';
+import { createSky, Environment, makeNoiseTexture } from './render/environment';
+import { DIAL_INFO, Instruments, telegraphAngle } from './render/instruments';
+import { Ocean } from './render/ocean';
+import { ShipModel, type XYZ } from './render/shipModel';
+import { loadSettings, saveSettings } from './settings';
+import { type RoleId, ROLES } from './sim/crew';
+import { SEA_STATES, ShipMotion, WaveField } from './sim/waves';
+import { createMenu } from './ui/menu';
+import { Label, Panel } from './ui/panel';
+import { type Grabbable, LeverGrab, RailGrab, WheelGrab } from './xr/grab';
+import { createHandState, type HandState, XRHands } from './xr/hands';
+
+const STEP = 1 / 60;
+const UP = new THREE.Vector3(0, 1, 0);
+
+type Target =
+  | { kind: 'crew'; role: RoleId; at: THREE.Vector3 }
+  | { kind: 'floor'; at: THREE.Vector3; label: string; go: THREE.Vector3 };
+
+export class App {
+  readonly renderer: THREE.WebGLRenderer;
+  readonly scene = new THREE.Scene();
+  readonly camera = new THREE.PerspectiveCamera(70, 1, 0.05, 20000);
+  readonly rig = new THREE.Group();
+  readonly settings = loadSettings();
+  readonly audio: ShipAudio;
+  readonly crew: BridgeCrew;
+  readonly panel: Panel;
+  readonly hands: XRHands;
+  /** PC のマウスを手に見立てたもの */
+  readonly mouse = createHandState(9, 'right', true);
+  readonly motion = new ShipMotion();
+  readonly waves = new WaveField();
+  model!: ShipModel;
+  private env = new Environment();
+  private sky: THREE.Mesh;
+  private ocean: Ocean;
+  private instruments!: Instruments;
+  private sun = new THREE.DirectionalLight(0xffffff, 2);
+  private hemi = new THREE.HemisphereLight(0xffffff, 0x445566, 1);
+  private subtitle = new Label(1200, 230, 0.95);
+  private tip = new Label(900, 200, 0.36);
+  private targetLabel = new Label(700, 120, 0.5);
+  private marker = new THREE.Group();
+  private beam: THREE.Line;
+  private fade: THREE.Mesh<THREE.SphereGeometry, THREE.MeshBasicMaterial>;
+  private fadeState: { t: number; run: (() => void) | null } = { t: 1, run: null };
+  private grabbables: Grabbable[] = [];
+  private wheel!: WheelGrab;
+  private levers!: [LeverGrab, LeverGrab];
+  private grabs = new Map<number, Grabbable>();
+  private aiming = new Map<number, Target | null>();
+  private wasPinching = new Map<number, boolean>();
+  private wasClosed = new Map<number, boolean>();
+  private panelHand: HandState | null = null;
+  private palmFor = 0;
+  private acc = 0;
+  private envTimer = 0;
+  private shadowDir = new THREE.Vector3();
+  private seaMatrix = new THREE.Matrix4();
+  private clock = new THREE.Timer();
+  private eye = 0;
+  private floorY = 0;
+  private climbing = false;
+  private gaze: { kind: string; t: number } = { kind: '', t: 0 };
+  private hintUntil = 0;
+  onFrame: ((dt: number) => void) | null = null;
+
+  constructor(container: HTMLElement, readonly base: string) {
+    this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.0;
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
+    this.renderer.shadowMap.autoUpdate = false;
+    this.renderer.xr.enabled = true;
+    this.renderer.xr.setReferenceSpaceType('local-floor');
+    container.appendChild(this.renderer.domElement);
+    addEventListener('resize', () => this.resize());
+    this.audio = new ShipAudio(base);
+    this.audio.volume = this.settings.volume;
+    this.audio.voiceOn = this.settings.voice;
+    this.crew = new BridgeCrew(this.audio);
+    this.camera.position.y = 1.6;
+    this.rig.add(this.camera);
+    this.scene.add(this.rig);
+
+    const noise = makeNoiseTexture();
+    this.sky = createSky(this.env, noise);
+    this.ocean = new Ocean(this.env, noise);
+    for (const o of [this.sky, this.ocean.group]) {
+      o.matrixAutoUpdate = false;
+      this.scene.add(o);
+    }
+    this.sun.castShadow = true;
+    const sc = this.sun.shadow.camera;
+    sc.left = sc.bottom = -17;
+    sc.right = sc.top = 17;
+    sc.near = 5;
+    sc.far = 95;
+    this.sun.shadow.bias = -0.0006;
+    this.sun.shadow.normalBias = 0.02;
+    this.sun.target.position.set(0, 9, -25);
+    this.scene.add(this.sun, this.sun.target, this.hemi);
+
+    this.hands = new XRHands(this.renderer, this.rig, base);
+    this.panel = new Panel(900, 1120, 0.33, createMenu({
+      crew: this.crew, settings: this.settings, inXR: () => this.renderer.xr.isPresenting,
+      possess: (r) => this.possess(r), recenter: () => this.goToStation(this.crew.role),
+      eyeOffset: (d) => { this.eye = THREE.MathUtils.clamp(this.eye + d, -0.4, 0.7); this.rig.position.y = this.floorY + this.eye; },
+      changed: (w) => this.applySettings(w), hoverNote: () => this.panel.hoverNote,
+    }), () => this.audio.tap());
+    this.scene.add(this.panel.mesh, this.subtitle.mesh, this.tip.mesh, this.targetLabel.mesh);
+
+    const ringMat = new THREE.MeshBasicMaterial({ color: 0xf3c04a, transparent: true, opacity: 0.9, depthTest: false });
+    const ring = new THREE.Mesh(new THREE.RingGeometry(0.17, 0.22, 32), ringMat);
+    ring.rotation.x = -Math.PI / 2;
+    this.marker.add(ring);
+    this.marker.visible = false;
+    this.beam = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]), new THREE.LineBasicMaterial({ color: 0xf3c04a, transparent: true, opacity: 0.7 }));
+    this.beam.frustumCulled = false;
+    this.beam.visible = false;
+    this.scene.add(this.marker, this.beam);
+    this.fade = new THREE.Mesh(new THREE.SphereGeometry(0.3, 12, 8), new THREE.MeshBasicMaterial({ color: 0, transparent: true, opacity: 1, side: THREE.BackSide, depthTest: false }));
+    this.fade.renderOrder = 100;
+    this.camera.add(this.fade);
+    this.resize();
+  }
+
+  async load(onProgress: (f: number) => void): Promise<void> {
+    const m = (this.model = await ShipModel.load(this.base, onProgress));
+    this.scene.add(m.group);
+    this.instruments = new Instruments(m.group, m.layout);
+    const l = m.layout;
+    this.wheel = new WheelGrab(m.wheel, l.parts.wheel.r, () => this.audio.click());
+    const start = 6;
+    this.levers = m.levers.map((g, i) => new LeverGrab(g, start, (n) => {
+      this.audio.click(1.4);
+      this.crew.telegraphMoved(i as 0 | 1, n);
+    })) as [LeverGrab, LeverGrab];
+    this.crew.bind(this.wheel, this.levers);
+    const v = (p: XYZ) => new THREE.Vector3(...p);
+    const lines: [THREE.Vector3, THREE.Vector3][] = l.rails.map(([a, b]) => [v(a), v(b)]);
+    for (const d of l.ladders) {
+      for (const s of [-1, 1]) lines.push([new THREE.Vector3(d.x + (s * d.w) / 2, d.y0, d.z), new THREE.Vector3(d.x + (s * d.w) / 2, d.y1, d.z)]);
+      for (let y = d.y0 + 0.3; y < d.y1; y += 0.3) lines.push([new THREE.Vector3(d.x - d.w / 2, y, d.z), new THREE.Vector3(d.x + d.w / 2, y, d.z)]);
+    }
+    const rail = new RailGrab(lines, 0.085, (delta) => {
+      this.climbing = true;
+      // 一度に大きくは動かさない（手の見失いで飛ばされるのを防ぐ）
+      this.rig.position.add(delta.clampLength(0, 0.12));
+    }, () => { this.climbing = false; });
+    this.grabbables = [this.wheel, ...this.levers, rail];
+    this.applySettings('sea');
+    this.applySettings('quality');
+    this.goToStation('captain');
+    this.syncCrewFigures();
+  }
+
+  start(): void {
+    this.renderer.setAnimationLoop((t) => {
+      this.clock.update(t);
+      this.frame(Math.min(0.1, this.clock.getDelta()));
+    });
+  }
+
+  resize(): void {
+    if (this.renderer.xr.isPresenting) return;
+    this.renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    this.renderer.setSize(innerWidth, innerHeight);
+    this.camera.aspect = innerWidth / innerHeight;
+    this.camera.updateProjectionMatrix();
+  }
+
+  async enterXR(): Promise<void> {
+    const beauty = this.settings.quality === 'beauty';
+    this.renderer.xr.setFramebufferScaleFactor(beauty ? 1.2 : 0.9);
+    const session = await navigator.xr!.requestSession('immersive-vr', { requiredFeatures: ['local-floor'], optionalFeatures: ['hand-tracking'] });
+    const rates = session.supportedFrameRates;
+    if (rates?.includes(72)) void session.updateTargetFrameRate?.(72)?.catch(() => {});
+    await this.renderer.xr.setSession(session);
+    this.renderer.xr.setFoveation(beauty ? 0.4 : 1);
+    this.panel.mesh.visible = false;
+    this.camera.near = 0.05;
+    // 頭の位置が取れるまで数フレーム待ってから、持ち場に立たせる
+    let n = 0;
+    const settle = (_: number) => {
+      if (++n > 8) {
+        this.goToStation(this.crew.role);
+        this.hintUntil = performance.now() + 14000;
+      } else session.requestAnimationFrame(settle);
+    };
+    session.requestAnimationFrame(settle);
+    session.addEventListener('end', () => {
+      this.camera.position.set(0, 1.6, 0);
+      this.camera.quaternion.identity();
+      this.resize();
+      this.goToStation(this.crew.role);
+    });
+  }
+
+  applySettings(what: 'sea' | 'quality' | 'audio' | 'other'): void {
+    const s = this.settings;
+    const sea = SEA_STATES[s.sea];
+    if (what === 'sea') {
+      this.waves.set(sea, s.windFrom);
+      this.refreshEnv();
+    } else if (what === 'quality') {
+      const beauty = s.quality === 'beauty';
+      this.model.setQuality(s.quality);
+      this.ocean.setDetail(beauty ? 'high' : 'low');
+      const size = beauty ? 2048 : 1024;
+      if (this.sun.shadow.mapSize.x !== size) {
+        this.sun.shadow.mapSize.set(size, size);
+        this.sun.shadow.map?.dispose();
+        this.sun.shadow.map = null;
+      }
+      this.shadowDir.set(0, 0, 0);
+      if (this.renderer.xr.isPresenting) this.renderer.xr.setFoveation(beauty ? 0.4 : 1);
+      this.refreshEnv();
+    } else if (what === 'audio') {
+      this.audio.voiceOn = s.voice;
+      this.audio.setVolume(s.volume);
+    }
+    saveSettings(s);
+    this.panel.invalidate();
+  }
+
+  private refreshEnv(): void {
+    const e = this.env;
+    e.set(this.settings.hour, SEA_STATES[this.settings.sea]);
+    this.sun.color.copy(e.sunColor);
+    this.sun.intensity = e.sunIntensity;
+    this.hemi.color.copy(e.zenith).lerp(e.horizon, 0.65);
+    const peak = Math.max(this.hemi.color.r, this.hemi.color.g, this.hemi.color.b, 0.001);
+    // 壁や甲板からの照り返しを含むので、空そのものより白に寄せる
+    this.hemi.color.multiplyScalar(1 / peak).lerp(new THREE.Color(1, 0.97, 0.9), 0.6);
+    this.hemi.groundColor.copy(this.hemi.color).multiplyScalar(0.62);
+    this.hemi.intensity = e.ambient * 2.5;
+    this.instruments.setGlow(e.night);
+    this.updateLamp();
+  }
+  private updateLamp(): void {
+    const lamps = this.model.layout.lamps;
+    this.model.setLamp(this.env.night, lamps.reduce((a, b) => (Math.abs(b[1] - this.floorY - 2) < Math.abs(a[1] - this.floorY - 2) ? b : a)));
+  }
+
+  // --- 移動と憑依 ---
+
+  private headPos(out = new THREE.Vector3()): THREE.Vector3 {
+    return this.camera.getWorldPosition(out);
+  }
+  /** 頭の水平位置が at、向きが yaw（省略時はそのまま）になるよう体を移す */
+  placeAt(at: THREE.Vector3, yaw?: number): void {
+    if (yaw !== undefined) {
+      const f = new THREE.Vector3(0, 0, -1).applyQuaternion(this.camera.quaternion);
+      const head = Math.atan2(-f.x, -f.z);
+      this.rig.rotation.y = this.renderer.xr.isPresenting ? yaw - head : yaw;
+      if (!this.renderer.xr.isPresenting) this.look(0, -0.08);
+    }
+    const local = this.camera.position.clone().applyAxisAngle(UP, this.rig.rotation.y);
+    this.floorY = at.y;
+    this.rig.position.set(at.x - local.x, at.y + this.eye, at.z - local.z);
+    this.rig.updateMatrixWorld(true);
+    this.updateLamp();
+  }
+  goToStation(role: RoleId): void {
+    const s = this.model.layout.stations[role];
+    this.placeAt(new THREE.Vector3(...s.pos), s.yaw);
+  }
+  private blink(run: () => void): void {
+    this.fadeState = { t: 0, run };
+  }
+  possess(role: RoleId): void {
+    if (role === this.crew.role) return;
+    for (const id of [...this.grabs.keys()]) this.drop(id);
+    this.blink(() => {
+      this.crew.possess(role);
+      this.syncCrewFigures();
+      this.goToStation(role);
+      this.panel.invalidate();
+    });
+  }
+  private syncCrewFigures(): void {
+    for (const r of ROLES) this.model.crew[r.id].visible = r.id !== this.crew.role;
+  }
+
+  /** その場所に立てるか。艦の床の範囲と障害物で判定する */
+  walkable(x: number, z: number, y: number): string | null {
+    const inPoly = (poly: [number, number][]) => {
+      let c = false;
+      for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+        const [xi, zi] = poly[i];
+        const [xj, zj] = poly[j];
+        if (zi > z !== zj > z && x < ((xj - xi) * (z - zi)) / (zj - zi) + xi) c = !c;
+      }
+      return c;
+    };
+    const l = this.model.layout;
+    for (const o of l.obstacles) if (Math.abs(o.y - y) < 0.1 && Math.hypot(x - o.x, z - o.z) < o.r) return null;
+    for (const f of l.floors) if (Math.abs(f.y - y) < 0.1 && inPoly(f.poly) && !f.holes.some(inPoly)) return f.name;
+    return null;
+  }
+
+  private aim(ray: THREE.Ray): Target | null {
+    const head = this.headPos();
+    let best: Target | null = null;
+    let bestT = Infinity;
+    const a = new THREE.Vector3();
+    for (const r of ROLES) {
+      if (r.id === this.crew.role) continue;
+      const p = this.model.layout.stations[r.id].pos;
+      if (Math.abs(p[1] - this.floorY) > 0.5) continue;
+      const d = Math.sqrt(ray.distanceSqToSegment(new THREE.Vector3(p[0], p[1] + 0.2, p[2]), new THREE.Vector3(p[0], p[1] + 1.65, p[2]), a));
+      const t = a.sub(ray.origin).length();
+      if (d < 0.27 && t < bestT) {
+        bestT = t;
+        best = { kind: 'crew', role: r.id, at: new THREE.Vector3(...p) };
+      }
+    }
+    if (best) return best;
+    for (const y of new Set(this.model.layout.floors.map((f) => f.y))) {
+      const t = (y - ray.origin.y) / ray.direction.y;
+      if (!(t > 0) || ray.direction.y > 0 || t > 12 || t > bestT) continue;
+      const p = ray.at(t, new THREE.Vector3());
+      // 梯子のまわりを指すと、上の階・下の階へ移る
+      const lad = this.model.layout.ladders.find((d) => Math.hypot(p.x - d.x, p.z - (d.z - 0.35)) < 0.55 && Math.abs(head.x - d.x) < 6);
+      if (lad) {
+        const up = this.floorY < lad.top[1] - 0.5;
+        const go = new THREE.Vector3(...(up ? lad.top : lad.bottom));
+        bestT = t;
+        best = { kind: 'floor', at: new THREE.Vector3(p.x, this.floorY + 0.02, p.z), go, label: up ? '羅針艦橋へ上がる' : '操舵室へ下りる' };
+        continue;
+      }
+      const name = this.walkable(p.x, p.z, y);
+      if (name && Math.abs(y - this.floorY) < 0.5) {
+        bestT = t;
+        best = { kind: 'floor', at: p.clone().setY(y + 0.02), go: p, label: '' };
+      }
+    }
+    return best;
+  }
+  private act(t: Target): void {
+    this.audio.tap();
+    if (t.kind === 'crew') this.possess(t.role);
+    else this.blink(() => this.placeAt(t.go));
+  }
+
+  // --- 手の操作 ---
+
+  private drop(id: number): void {
+    const g = this.grabs.get(id);
+    if (!g) return;
+    this.grabs.delete(id);
+    g.end(this.allHands().find((h) => h.id === id)!);
+  }
+  private allHands(): HandState[] {
+    return [...this.hands.states, this.mouse];
+  }
+
+  private updateHand(h: HandState): void {
+    const pinched = h.pinching && !this.wasPinching.get(h.id);
+    const released = !h.pinching && !!this.wasPinching.get(h.id);
+    const closedNow = h.closed && !this.wasClosed.get(h.id);
+    this.wasPinching.set(h.id, h.pinching);
+    this.wasClosed.set(h.id, h.closed);
+    const held = this.grabs.get(h.id);
+    if (held) {
+      if (!h.closed || !held.move(h)) this.drop(h.id);
+      return;
+    }
+    if (!h.tracked) {
+      this.aiming.delete(h.id);
+      return;
+    }
+    const ray = new THREE.Ray(h.rayOrigin, h.rayDir);
+    // 1. 近くの部品をつかむ
+    if (closedNow) {
+      let best: Grabbable | null = null;
+      let bd = Infinity;
+      for (const g of this.grabbables) {
+        if (h.virtual) {
+          if (!g.project(ray, h.grip) || h.grip.distanceTo(h.rayOrigin) > 1.6) continue;
+        }
+        const d = g.reach(h.grip);
+        if (d !== null && d < bd) {
+          bd = d;
+          best = g;
+        }
+      }
+      if (best) {
+        if (h.virtual) best.project(ray, h.grip);
+        best.start(h);
+        this.grabs.set(h.id, best);
+        this.audio.click(1.2);
+        return;
+      }
+    }
+    // 2. 操作パネル。出している側の手では操作しない
+    if (this.panel.mesh.visible && h !== this.panelHand) {
+      if (!h.virtual && this.panel.poke(h.id, h.indexTip)) return;
+      if (h.virtual || h.pinching || pinched) {
+        if (this.panel.ray(ray, pinched) !== null) {
+          this.aiming.delete(h.id);
+          return;
+        }
+      }
+    }
+    if (h === this.panelHand) return;
+    // 3. つまんでいる間は行き先を示し、離すと移る
+    if (h.virtual) return; // マウスは pc.ts が処理する
+    if (pinched) this.aiming.set(h.id, null);
+    if (h.pinching && this.aiming.has(h.id)) this.aiming.set(h.id, this.aim(ray));
+    if (released && this.aiming.has(h.id)) {
+      const t = this.aiming.get(h.id);
+      this.aiming.delete(h.id);
+      if (t) this.act(t);
+    }
+  }
+
+  private showAim(): void {
+    let shown = false;
+    for (const [id, t] of this.aiming) {
+      const h = this.allHands().find((x) => x.id === id)!;
+      const pos = this.beam.geometry.getAttribute('position') as THREE.BufferAttribute;
+      const to = t ? (t.kind === 'crew' ? t.at.clone().setY(t.at.y + 1.1) : t.at) : h.rayOrigin.clone().addScaledVector(h.rayDir, 2.5);
+      pos.setXYZ(0, h.rayOrigin.x, h.rayOrigin.y, h.rayOrigin.z);
+      pos.setXYZ(1, to.x, to.y, to.z);
+      pos.needsUpdate = true;
+      this.beam.visible = !h.virtual;
+      this.marker.visible = !!t;
+      if (t) {
+        this.marker.position.copy(t.at).setY(t.at.y + 0.01);
+        const text = t.kind === 'crew' ? `${ROLES.find((r) => r.id === t.role)!.name}に憑依` : t.label;
+        this.targetLabel.set(text ? [{ text }] : []);
+        const p = t.at.clone().setY(t.at.y + (t.kind === 'crew' ? 1.82 : 0.4));
+        this.targetLabel.mesh.position.copy(p);
+        this.targetLabel.mesh.quaternion.copy(this.camera.getWorldQuaternion(new THREE.Quaternion()));
+      }
+      shown = true;
+      if (t) break;
+    }
+    if (!shown) this.beam.visible = false;
+    if (!shown || ![...this.aiming.values()].some(Boolean)) {
+      this.marker.visible = false;
+      this.targetLabel.mesh.visible = false;
+    }
+  }
+  /** PC 用: マウスの先にある行き先を示し、click なら移る */
+  mouseAim(click: boolean): void {
+    const t = this.aim(new THREE.Ray(this.mouse.rayOrigin, this.mouse.rayDir));
+    if (click) {
+      this.aiming.delete(this.mouse.id);
+      if (t) this.act(t);
+    } else if (t && (t.kind === 'crew' || t.label)) this.aiming.set(this.mouse.id, t);
+    else this.aiming.delete(this.mouse.id);
+  }
+  isGrabbing(h: HandState): boolean {
+    return this.grabs.has(h.id);
+  }
+  heldBy(h: HandState): Grabbable[] {
+    const g = this.grabs.get(h.id);
+    return g ? [g] : [];
+  }
+
+  /** 手のひらを顔に向けると、その手首にパネルが開く */
+  private updatePanel(dt: number): void {
+    if (!this.renderer.xr.isPresenting) {
+      this.panelHand = null;
+      return;
+    }
+    const head = this.headPos();
+    const facing = (h: HandState) => {
+      const to = head.clone().sub(h.wrist);
+      const d = to.length();
+      return h.tracked && !h.closed && !this.grabs.has(h.id) && d < 0.75 ? h.palm.dot(to.divideScalar(d)) : -1;
+    };
+    if (this.panelHand) {
+      const h = this.panelHand;
+      this.palmFor = facing(h) > 0.35 ? 0 : this.palmFor + dt;
+      if (this.palmFor > 0.35) {
+        this.panelHand = null;
+        this.panel.mesh.visible = false;
+        this.palmFor = 0;
+        return;
+      }
+      this.placePanel(h, head, 1 - Math.exp(-dt * 9));
+    } else {
+      const h = this.hands.states.find((x) => facing(x) > 0.78);
+      this.palmFor = h ? this.palmFor + dt : 0;
+      if (h && this.palmFor > 0.22) {
+        this.panelHand = h;
+        this.palmFor = 0;
+        this.panel.mesh.visible = true;
+        this.panel.clearHover();
+        this.panel.invalidate();
+        this.placePanel(h, head, 1);
+        this.audio.tap();
+      }
+    }
+  }
+  private placePanel(h: HandState, head: THREE.Vector3, k: number): void {
+    const m = this.panel.mesh;
+    const right = new THREE.Vector3().subVectors(head, h.wrist).cross(UP).normalize().negate();
+    // 手のひらの内側・上へずらし、もう片方の手で押しやすくする
+    const at = h.wrist.clone().addScaledVector(right, h.side === 'left' ? 0.17 : -0.17).add(new THREE.Vector3(0, 0.2, 0));
+    m.position.lerp(at, k);
+    const look = new THREE.Matrix4().lookAt(head, m.position, UP);
+    m.quaternion.slerp(new THREE.Quaternion().setFromRotationMatrix(look), k);
+  }
+  togglePanelPC(): void {
+    this.panel.mesh.visible = !this.panel.mesh.visible;
+    this.panel.invalidate();
+  }
+
+  /** PC の視点 */
+  private pcYaw = 0;
+  private pcPitch = 0;
+  look(yaw: number, pitch: number, relative = false): void {
+    this.pcYaw = relative ? this.pcYaw + yaw : yaw;
+    this.pcPitch = THREE.MathUtils.clamp(relative ? this.pcPitch + pitch : pitch, -1.45, 1.45);
+    this.camera.rotation.set(this.pcPitch, this.pcYaw, 0, 'YXZ');
+  }
+  /** PC の歩行。床の外へは出ない */
+  walk(forward: number, right: number, dt: number): void {
+    const y = this.rig.rotation.y + this.pcYaw;
+    const v = 1.7 * dt;
+    const dx = (-Math.sin(y) * forward + Math.cos(y) * right) * v;
+    const dz = (-Math.cos(y) * forward - Math.sin(y) * right) * v;
+    const h = this.headPos();
+    const ok = (x: number, z: number) => this.walkable(x, z, this.floorY);
+    if (!ok(h.x, h.z)) {
+      // 持ち場の立ち位置が障害物の縁にかかっていても抜け出せるようにする
+      this.rig.position.x += dx;
+      this.rig.position.z += dz;
+      return;
+    }
+    if (ok(h.x + dx, h.z)) this.rig.position.x += dx;
+    if (ok(this.headPos().x, h.z + dz)) this.rig.position.z += dz;
+  }
+
+  /** 梯子や手すりを離したら、近い床へ降ろす */
+  private settle(dt: number): void {
+    if (this.climbing) return;
+    const h = this.headPos();
+    const feet = this.rig.position.y - this.eye;
+    if (Math.abs(feet - this.floorY) > 0.004) {
+      let near = this.floorY;
+      for (const f of this.model.layout.floors) if (Math.abs(f.y - feet) < Math.abs(near - feet)) near = f.y;
+      if (near !== this.floorY) {
+        this.floorY = near;
+        this.updateLamp();
+        if (!this.walkable(h.x, h.z, near)) {
+          const l = this.model.layout.ladders[0];
+          const go = new THREE.Vector3(...(near > l.y0 + 1 ? l.top : l.bottom));
+          this.blink(() => this.placeAt(go));
+        }
+      }
+      this.rig.position.y += (this.floorY + this.eye - this.rig.position.y) * (1 - Math.exp(-dt * 10));
+    }
+  }
+
+  // --- 毎フレーム ---
+
+  private frame(dt: number): void {
+    this.onFrame?.(dt);
+    this.hands.update(dt);
+    this.acc += dt;
+    while (this.acc >= STEP) {
+      this.acc -= STEP;
+      this.waves.time += STEP;
+      this.crew.step(STEP);
+      this.motion.step(this.waves, this.crew.ship, STEP);
+    }
+    this.updatePanel(dt);
+    for (const h of this.hands.states) this.updateHand(h);
+    this.updateHand(this.mouse);
+    this.settle(dt);
+    this.showAim();
+    this.updateWorld(dt);
+    this.updateLabels(dt);
+    this.updateFade(dt);
+    this.renderer.render(this.scene, this.camera);
+  }
+
+  private updateWorld(dt: number): void {
+    const s = this.crew.ship;
+    const k = this.settings.motion;
+    this.settings.hour = (this.settings.hour + dt / 3600) % 24;
+    this.envTimer += dt;
+    if (this.envTimer > 20) {
+      this.envTimer = 0;
+      this.refreshEnv();
+    }
+    this.env.uniforms.uTime.value = this.waves.time;
+    // 艦を固定し、海と空を逆に動かす。部屋の床と艦の床が常に一致する
+    const e = new THREE.Euler(this.motion.pitch * k, -s.heading, -this.motion.roll * k, 'YXZ');
+    const q = new THREE.Quaternion().setFromEuler(e);
+    this.seaMatrix.compose(new THREE.Vector3(0, this.motion.heave * k, 0), q, new THREE.Vector3(1, 1, 1)).invert();
+    this.ocean.group.matrix.copy(this.seaMatrix);
+    this.ocean.group.matrixWorldNeedsUpdate = true;
+    this.ocean.update(this.waves, s, SEA_STATES[this.settings.sea].wind, this.seaMatrix);
+    q.invert();
+    this.sky.matrix.makeRotationFromQuaternion(q);
+    this.sky.matrixWorldNeedsUpdate = true;
+
+    const dir = this.env.sunDir.clone().applyQuaternion(q);
+    if (dir.angleTo(this.shadowDir) > (this.settings.quality === 'beauty' ? 0.004 : 0.014) || !this.shadowDir.lengthSq()) {
+      this.shadowDir.copy(dir);
+      this.sun.position.copy(this.sun.target.position).addScaledVector(dir, 50);
+      this.renderer.shadowMap.needsUpdate = true;
+    }
+
+    const m = this.model;
+    m.wheel.rotation.z = -this.wheel.angle;
+    this.levers.forEach((l, i) => {
+      const o = m.levers[i];
+      o.rotation.z += (-telegraphAngle(l.index) - o.rotation.z) * (1 - Math.exp(-dt * 12));
+    });
+    this.instruments.update(s, this.motion.roll * k, this.settings.hour, this.crew.reply);
+    // 見えない階の計器は描かない
+    for (const d of this.instruments.dials) d.group.visible = d.y > this.floorY && d.y < this.floorY + 2.3;
+
+    const z = this.headPos().z;
+    const outside = this.floorY > 9 ? THREE.MathUtils.smoothstep(z, -24, -22.5) * 0.75 + 0.25 : 0;
+    this.audio.update((s.rpmPort + s.rpmStbd) / 2, Math.abs(s.u), SEA_STATES[this.settings.sea].wind, SEA_STATES[this.settings.sea].height, outside);
+  }
+
+  private panelTimer = 0;
+  private updateLabels(dt: number): void {
+    const head = this.headPos();
+    const hq = this.camera.getWorldQuaternion(new THREE.Quaternion());
+    const f = new THREE.Vector3(0, 0, -1).applyQuaternion(hq);
+    const xr = this.renderer.xr.isPresenting;
+
+    const lines: { text: string; color?: string; px?: number }[] = [];
+    const c = this.crew.caption;
+    if (this.settings.subtitles && c) lines.push({ text: `${c.who}「${c.text}」`, px: 50 });
+    if (performance.now() < this.hintUntil) {
+      const seen = this.hands.states.some((h) => h.tracked);
+      lines.push({ text: seen ? '手のひらを顔に向けると、号令のパネルが開きます' : 'コントローラーを置いて、両手を前に出してください', px: 38, color: '#ffe9b0' });
+    }
+    if (this.settings.notes && this.crew.guide) lines.push({ text: this.crew.guide, px: 38, color: '#ffe9b0' });
+    this.subtitle.set(lines);
+    const sub = this.subtitle.mesh;
+    if (sub.visible) {
+      const flat = f.clone().setY(0).normalize();
+      const at = xr
+        ? head.clone().addScaledVector(flat, 1.25).add(new THREE.Vector3(0, -0.66, 0))
+        : head.clone().add(new THREE.Vector3(0, -0.5, -1.15).applyQuaternion(hq));
+      sub.position.lerp(at, xr && sub.position.distanceTo(at) < 2 ? 1 - Math.exp(-dt * 3.5) : 1);
+      if (xr) sub.quaternion.setFromRotationMatrix(new THREE.Matrix4().lookAt(head, sub.position, UP));
+      else sub.quaternion.copy(hq);
+    }
+
+    // 計器を見つめると説明が出る
+    let kind = '';
+    let spot: THREE.Object3D | null = null;
+    if (this.settings.notes && !this.panel.mesh.visible) {
+      let best = 0.991;
+      for (const d of this.instruments.dials) {
+        if (!d.group.visible) continue;
+        const to = d.group.getWorldPosition(new THREE.Vector3()).sub(head);
+        const dist = to.length();
+        const cos = to.divideScalar(dist).dot(f);
+        if (dist < 2.6 && cos > best) {
+          best = cos;
+          kind = d.kind;
+          spot = d.group;
+        }
+      }
+    }
+    this.gaze = kind === this.gaze.kind ? { kind, t: this.gaze.t + dt } : { kind, t: 0 };
+    if (kind && spot && this.gaze.t > 0.7) {
+      const info = DIAL_INFO[kind];
+      this.tip.set([{ text: info.title, px: 46, color: '#f3dfa6' }, { text: info.note, px: 32 }]);
+      const p = spot.getWorldPosition(new THREE.Vector3());
+      this.tip.mesh.position.copy(p).add(new THREE.Vector3(0, kind.startsWith('telegraph') ? 0.34 : -0.22, 0.06));
+      this.tip.mesh.quaternion.copy(hq);
+    } else this.tip.set([]);
+
+    if (this.panel.mesh.visible) {
+      if (!xr) {
+        const m = this.panel.mesh;
+        const vh = Math.tan((this.camera.fov * Math.PI) / 360) * 0.52;
+        m.position.copy(head).add(new THREE.Vector3(vh * this.camera.aspect - 0.185, 0, -0.52).applyQuaternion(hq));
+        m.scale.setScalar(Math.min(1, (vh * 1.94) / this.panel.height));
+        m.quaternion.copy(hq);
+      } else this.panel.mesh.scale.setScalar(1);
+      this.panelTimer += dt;
+      if (this.panelTimer > 0.25) {
+        this.panelTimer = 0;
+        this.panel.invalidate();
+      }
+      this.panel.render();
+    }
+  }
+
+  private updateFade(dt: number): void {
+    const f = this.fadeState;
+    f.t = Math.min(1, f.t + dt / 0.34);
+    if (f.run && f.t >= 0.5) {
+      const run = f.run;
+      f.run = null;
+      run();
+    }
+    const o = f.t < 0.5 && f.run ? f.t * 2 : (1 - f.t) * 2;
+    this.fade.material.opacity = o;
+    this.fade.visible = o > 0.01;
+  }
+}

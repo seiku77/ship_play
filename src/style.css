@@ -1,0 +1,21 @@
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { margin: 0; height: 100%; background: #0c1318; color: #f2eee2; overflow: hidden;
+  font-family: "Hiragino Sans", "Noto Sans CJK JP", "Noto Sans JP", sans-serif; }
+#view, #view canvas { position: fixed; inset: 0; display: block; touch-action: none; }
+#title { position: fixed; inset: 0; display: flex; flex-direction: column; justify-content: flex-end; gap: 14px;
+  padding: clamp(20px, 5vw, 56px); background: linear-gradient(to top, rgba(6, 12, 17, .92), rgba(6, 12, 17, .25) 65%, transparent); }
+h1 { margin: 0; font: 700 clamp(44px, 9vw, 92px)/1 "Hiragino Mincho ProN", "Noto Serif CJK JP", "Noto Serif JP", serif; letter-spacing: .12em; }
+#title p { margin: 0; max-width: 34em; line-height: 1.7; color: #d5dadb; }
+.row { display: flex; flex-wrap: wrap; gap: 12px; }
+button { font: inherit; font-weight: 700; padding: 15px 26px; border: 1px solid #a78d4e; border-radius: 6px; cursor: pointer;
+  background: #c79a3c; color: #17120a; min-height: 52px; }
+button.sub { background: rgba(12, 19, 24, .6); color: #f2eee2; }
+button:disabled { opacity: .45; cursor: default; }
+button:focus-visible { outline: 3px solid #fff; outline-offset: 2px; }
+.track { height: 4px; max-width: 420px; background: rgba(255, 255, 255, .18); }
+#bar { height: 100%; width: 0; background: #c79a3c; }
+#help { position: fixed; left: 14px; top: 12px; margin: 0; padding: 8px 12px; font-size: 13px; line-height: 1.7;
+  background: rgba(10, 14, 18, .6); border-radius: 6px; pointer-events: none; }
+#credit { font-size: 12px; color: #a9b2b5; }
+#credit a { color: inherit; }

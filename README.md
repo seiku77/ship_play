@@ -1,1 +1,41 @@
 # ship_play
+
+1940年竣工時の駆逐艦「雪風」に実物大で乗り、号令と乗組員への憑依で動かす VR（Quest 3 / 3S のブラウザ、WebXR）。
+
+- 仕様と段階: [docs/SPEC.md](docs/SPEC.md)
+- 再現の根拠（確定・推定）: [docs/SOURCES.md](docs/SOURCES.md)
+
+## 開発
+
+```sh
+npm ci
+npm run dev     # http://localhost:5173 （PC の画面でも試せる）
+npm test        # 運動・波・号令の計算
+npm run build   # dist/ へ出力
+```
+
+main に入ると GitHub Pages へ配信する。初回だけ、リポジトリの Settings → Pages で Source を「GitHub Actions」にする。
+
+## 操作
+
+| | VR（素手） | PC |
+|---|---|---|
+| 号令パネル | 手のひらを顔に向ける | M |
+| 舵輪・把手 | 握って回す | ドラッグ |
+| 移動 | 床を指さしてつまみ、離す | WASD、床をクリック |
+| 憑依 | 乗組員を指さしてつまみ、離す | 乗組員をクリック |
+| 上り下り | 梯子を握って引き寄せる、または梯子を指さす | 梯子をクリック |
+
+## モデルと音声の作り直し
+
+```sh
+pip install bpy pyopenjtalk numpy
+python tools/blender/build_ship.py          # --fast で粗く速く
+python tools/voice/make_voice.py <nitech_jp_atr503_m001.htsvoice>
+```
+
+## 素材の権利
+
+- 音声: HTS Voice "NIT ATR503 M001"（名古屋工業大学・東京工業大学、[CC BY 3.0](https://creativecommons.org/licenses/by/3.0/deed.ja)）で合成し加工
+- 手のモデル: [webxr-input-profiles](https://github.com/immersive-web/webxr-input-profiles)（MIT、Copyright (c) 2019 Amazon）
+- 艦と乗組員のモデル、模様、効果音: このリポジトリのコードで生成

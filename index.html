@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>雪風 ― 実物大の駆逐艦を動かす</title>
+<meta name="description" content="1940年竣工時の駆逐艦「雪風」に実物大で乗り、号令と操舵で動かすVR">
+<link rel="icon" href="data:,">
+</head>
+<body>
+<div id="view"></div>
+<div id="title">
+  <h1>雪風</h1>
+  <p>全長118.5m。1940年の駆逐艦の艦橋に立ち、号令を出すか、乗組員に憑依して自分の手で動かします。</p>
+  <div class="track"><div id="bar"></div></div>
+  <div class="row">
+    <button id="vr" disabled>VRで乗艦する</button>
+    <button id="pc" class="sub" disabled>この画面で試す</button>
+  </div>
+  <p id="msg">艦を読み込んでいます…</p>
+  <p id="credit">音声：HTS Voice “NIT ATR503 M001”（名古屋工業大学ほか、<a href="https://creativecommons.org/licenses/by/3.0/deed.ja">CC BY 3.0</a>）を加工</p>
+</div>
+<p id="help" hidden>ドラッグ：見回す／舵輪・把手をつかんで回す　WASD：歩く　クリック：移動・憑依　M：号令パネル</p>
+<script type="module" src="/src/main.ts"></script>
+</body>
+</html>
