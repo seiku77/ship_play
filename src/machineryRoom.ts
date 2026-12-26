@@ -12,7 +12,7 @@ const brass = () => new THREE.MeshLambertMaterial({ color: 0xc39a4a });
 const black = new THREE.MeshLambertMaterial({ color: 0x1c1d1f });
 
 /** 軸が z 向きの輪ハンドル */
-function handwheel(r: number, rim: number): THREE.Group {
+export function handwheel(r: number, rim: number): THREE.Group {
   const g = new THREE.Group();
   const m = new THREE.MeshLambertMaterial({ color: rim });
   g.add(new THREE.Mesh(new THREE.TorusGeometry(r, r * 0.09, 8, 36), m));

@@ -2,7 +2,7 @@ import { DEG, KNOT } from './constants';
 import { type HelmOrder, SPEED_ORDERS, type SpeedOrder, speedOrder } from './orders';
 import { angleDiff, type ShipState } from './shipDynamics';
 
-export type RoleId = 'captain' | 'helmsman' | 'telegraph' | 'lookout' | 'engine' | 'boiler';
+export type RoleId = 'captain' | 'helmsman' | 'telegraph' | 'lookout' | 'engine' | 'boiler' | 'gunner' | 'loader' | 'torpedo';
 export interface Role {
   id: RoleId;
   name: string;
@@ -15,6 +15,9 @@ export const ROLES: Role[] = [
   { id: 'lookout', name: '見張員', note: '双眼望遠鏡で海を見張り、見つけたものを報告する' },
   { id: 'engine', name: '機関科員', note: '機関室で応答器と操縦弁を扱い、主機の回転を合わせる' },
   { id: 'boiler', name: '缶員', note: '缶室で噴燃器と送風を加減し、蒸気を保つ' },
+  { id: 'gunner', name: '砲手', note: '1番砲塔で旋回と仰角の針を合わせ、撃つ' },
+  { id: 'loader', name: '装弾手', note: '1番砲塔で弾丸と装薬を込める' },
+  { id: 'torpedo', name: '魚雷員', note: '1番発射管を舷側へ向け、魚雷を発射する' },
 ];
 
 /** 乗組員の発話。画面では字幕、音声では voice の連結で鳴らす */

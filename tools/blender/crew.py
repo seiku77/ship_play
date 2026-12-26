@@ -126,3 +126,15 @@ def boiler(z):
 
 def engine(z):
     person(z, False, [(-0.3, 1.05, -0.45), (0.3, 1.05, -0.45)], lean=0.02)
+
+
+def gunner(z):
+    person(z, False, [(-0.27, 1.0, -0.62), (0.27, 1.0, -0.62)], lean=0.05)
+
+
+def loader(z):
+    person(z, False, [(-0.2, 1.0, -0.35), (0.2, 1.0, -0.35)], lean=0.03)
+
+
+def torpedo(z):
+    person(z, False, [(-0.12, 0.88, -0.42), (0.24, 0.98, -0.4)], lean=0.02)

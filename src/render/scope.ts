@@ -1,21 +1,23 @@
 import * as THREE from 'three';
 import { Label } from '../ui/panel';
 
-/** 視野の角度。約 12 倍の見え方 */
-const FOV = 6;
 const RADIUS = 0.17;
 
 /** 双眼望遠鏡の見え方。別のカメラで描いた像を、望遠鏡の上の丸い窓に映す */
 export class Scope {
   readonly group = new THREE.Group();
-  readonly camera = new THREE.PerspectiveCamera(FOV, 1, 2, 20000);
+  readonly camera: THREE.PerspectiveCamera;
   private target = new THREE.WebGLRenderTarget(640, 640, { type: THREE.HalfFloatType, samples: 2 });
   private reticle: CanvasRenderingContext2D;
   private tex: THREE.CanvasTexture;
   private label = new Label(640, 90, 0.3);
   private drawn = -1;
 
-  constructor() {
+  /** fov は視野の角度。6 度で約 12 倍の見え方 */
+  constructor(fov = 6) {
+    this.camera = new THREE.PerspectiveCamera(fov, 1, 8, 20000);
+    if (fov === 6) this.camera.near = 2;
+    this.camera.updateProjectionMatrix();
     const view = new THREE.Mesh(new THREE.CircleGeometry(RADIUS, 48), // 画面の海と空はトーンマップしないので、窓でも掛けない
       new THREE.MeshBasicMaterial({ map: this.target.texture, toneMapped: false }));
     const c = document.createElement('canvas');

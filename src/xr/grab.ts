@@ -245,3 +245,37 @@ export class CockGrab implements Grabbable {
   }
   end(): void {}
 }
+
+/** 手に持って運ぶもの。離した場所を知らせて、元の台へ戻る */
+export class CarryGrab implements Grabbable {
+  held = false;
+  private plane = new THREE.Plane();
+
+  constructor(
+    private obj: THREE.Object3D, private home: THREE.Vector3, private dropY: number,
+    private canTake: () => boolean, private onDrop: (at: THREE.Vector3) => void,
+  ) {
+    obj.position.copy(home);
+  }
+  reach(p: THREE.Vector3): number | null {
+    const d = this.home.distanceTo(p);
+    return d < 0.22 && this.canTake() ? d : null;
+  }
+  project(ray: THREE.Ray, out: THREE.Vector3): THREE.Vector3 | null {
+    this.plane.set(new THREE.Vector3(0, 1, 0), -(this.held ? this.dropY : this.home.y));
+    return ray.intersectPlane(this.plane, out);
+  }
+  start(h: HandState): void {
+    this.held = true;
+    this.obj.position.copy(h.grip);
+  }
+  move(h: HandState): boolean {
+    this.obj.position.copy(h.grip);
+    return true;
+  }
+  end(): void {
+    this.held = false;
+    this.onDrop(this.obj.position);
+    this.obj.position.copy(this.home);
+  }
+}

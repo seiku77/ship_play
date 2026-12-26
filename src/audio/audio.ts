@@ -16,6 +16,7 @@ export class ShipAudio {
   private hiss!: GainNode;
   private whine!: GainNode;
   private whineOsc!: OscillatorNode;
+  private noise!: AudioBuffer;
   volume = 0.8;
   voiceOn = true;
 
@@ -33,6 +34,7 @@ export class ShipAudio {
     const noise = ctx.createBuffer(1, len, ctx.sampleRate);
     const d = noise.getChannelData(0);
     for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+    this.noise = noise;
     const loop = (type: BiquadFilterType, freq: number, q: number) => {
       const src = ctx.createBufferSource();
       src.buffer = noise;
@@ -108,7 +110,7 @@ export class ShipAudio {
   }
 
   /** 缶室の送風と炎、機関室のタービン、安全弁の音 */
-  machinery(zone: 'deck' | 'boiler' | 'engine', fan: number, fire: number, load: number, blowing: boolean): void {
+  machinery(zone: 'deck' | 'boiler' | 'engine' | 'turret', fan: number, fire: number, load: number, blowing: boolean): void {
     if (!this.ctx) return;
     const t = this.ctx.currentTime;
     this.furnace.gain.setTargetAtTime(zone === 'boiler' ? 0.06 + 0.22 * fan + 0.14 * fire : 0, t, 0.3);
@@ -120,7 +122,7 @@ export class ShipAudio {
   /** 声の高さを役ごとに少し変える */
   say(s: Speech): number {
     if (!this.ctx || !this.voice || !this.voiceOn) return 0;
-    const rate = { captain: 0.93, helmsman: 1.05, telegraph: 1.0, lookout: 1.1, engine: 0.9, boiler: 1.08 }[s.who];
+    const rate = { captain: 0.93, helmsman: 1.05, telegraph: 1.0, lookout: 1.1, engine: 0.9, boiler: 1.08, gunner: 0.96, loader: 1.12, torpedo: 1.02 }[s.who];
     let t = Math.max(this.ctx.currentTime + 0.02, this.queueEnd[s.who] ?? 0);
     const t0 = t;
     for (const key of s.voice) {
@@ -137,6 +139,26 @@ export class ShipAudio {
     }
     this.queueEnd[s.who] = t + 0.15;
     return t - t0;
+  }
+
+  /** 砲声と爆発。delay は音が届くまでの時間 [s] */
+  boom(strength: number, delay = 0, muffled = false): void {
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime + delay + 0.01;
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noise;
+    const f = this.ctx.createBiquadFilter();
+    f.type = 'lowpass';
+    f.frequency.setValueAtTime(muffled ? 500 : 2400, t);
+    f.frequency.exponentialRampToValueAtTime(90, t + 1.1);
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0, t);
+    g.gain.linearRampToValueAtTime(0.9 * strength, t + 0.006);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 1.6);
+    src.connect(f).connect(g).connect(this.master);
+    src.start(t);
+    src.stop(t + 1.7);
+    this.ping(52, 0.45 * strength, t, 0.5);
   }
 
   /** 速力通信器の鐘 */

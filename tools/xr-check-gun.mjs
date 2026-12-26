@@ -1,0 +1,92 @@
+// 砲雷撃の移動と操作を通しで確かめる（コントローラー）。
+// 使い方: npm run dev を動かしたまま node tools/xr-check-gun.mjs [画面の保存先]
+import { p, S, ev, wait, ok, done } from './xr-env.mjs';
+await ev(()=>{xrd.primaryInputMode='controller'; xrd.position.set(0,1.62,0);
+  xrd.controllers.left.position.set(-0.25,1.1,-0.3); xrd.controllers.right.position.set(0.25,1.1,-0.3);
+  window.V=()=>app.camera.position.clone();
+  window.hand=(s)=>app.hands.states.find(h=>h.side===s);
+  window.aimAt=(s,t)=>{const h=hand(s); const to=V().set(...t).sub(h.rayOrigin).normalize(); const inv=app.rig.quaternion.clone().invert();
+    const from=h.rayDir.clone().applyQuaternion(inv); to.applyQuaternion(inv);
+    const q=app.camera.quaternion.clone().setFromUnitVectors(from,to); const c=q.clone().set(...xrd.controllers[s].quaternion.quat); q.multiply(c); xrd.controllers[s].quaternion.set(q.x,q.y,q.z,q.w);};
+  window.moveTo=(s,t)=>{const d=V().set(...t).sub(hand(s).grip).applyQuaternion(app.rig.quaternion.clone().invert()); const q=xrd.controllers[s].position; q.set(q.x+d.x,q.y+d.y,q.z+d.z);};
+  window.head=()=>app.camera.getWorldPosition(V()).toArray();
+});
+await p.click('#vr'); await wait(2500);
+await ev(()=>{app.settings.motion=0;});
+const btn=async(s,id,v,ms=260)=>{await ev(([s,id,v])=>xrd.controllers[s].updateButtonValue(id,v),[s,id,v]);await wait(ms);};
+const put=async(s,t)=>{for(let i=0;i<2;i++){await ev(([s,t])=>moveTo(s,t),[s,t]);await wait(170);}};
+const point=async(s,t)=>{for(let i=0;i<3;i++){await ev(([s,t])=>aimAt(s,t),[s,t]);await wait(160);}};
+const go=async(t,ms=1100)=>{await point('right',t);await btn('right','trigger',1);await point('right',t);await btn('right','trigger',0,ms);};
+const look=async(yaw,pitch)=>{await ev(([y,x])=>{const q=app.camera.quaternion.clone().setFromEuler(app.camera.rotation.clone().set(x,y,0,'YXZ'));xrd.quaternion.set(q.x,q.y,q.z,q.w)},[yaw,pitch]);await wait(500);};
+const state=()=>ev(()=>({zone:app.zone,floor:+app.floorY.toFixed(2),h:head().map(v=>+v.toFixed(2))}));
+const park=()=>ev(()=>{xrd.controllers.right.position.set(0.25,1.1,-0.3)});
+const until=(f,a)=>p.waitForFunction(f,a,{timeout:60000}).catch(()=>{});
+const P=await ev(()=>app.model.layout.parts);
+const G=P.gunroom;
+const grab=async(at)=>{await put('right',at);await btn('right','squeeze',1);await btn('right','squeeze',0);};
+const carry=async(from,to)=>{await put('right',from);await btn('right','squeeze',1);await put('right',to);await btn('right','squeeze',0);};
+
+await ev(()=>app.placeAt(V().set(3.2,5.75,-37.4))); await wait(500);
+await go([2.0,6.6,-37.5]);
+let s=await state(); ok('甲板の扉を指して1番砲塔に入る', s.zone==='turret', JSON.stringify(s));
+ok('中では海と甲板を描かない', await ev(()=>!app.ocean.group.visible&&!app.model.zones.deck.visible&&app.model.zones.turret.visible));
+await go([2.0,6.6,-37.5]);
+s=await state(); ok('扉を指して甲板へ出る', s.zone==='deck', JSON.stringify(s));
+
+await ev(()=>{window.lines=[];window.sounds=0;const say=app.audio.say.bind(app.audio);app.audio.say=(x)=>{lines.push(x.text);return say(x)};const boom=app.audio.boom.bind(app.audio);app.audio.boom=(...a)=>{sounds++;return boom(...a)};});
+await ev(()=>app.possess('gunner')); await wait(2000); await look(0,-0.12);
+s=await state(); ok('砲手に憑依', s.zone==='turret'&&await ev(()=>app.crew.role==='gunner'), JSON.stringify(s));
+await until(()=>lines.some(t=>t.endsWith('撃ち方始め'))); ok('艦長が撃ち方始めを命じ、的が出る', await ev(()=>app.crew.gunnery.open&&!!app.crew.gunnery.target&&!!app.crew.gunnery.solution));
+await p.screenshot({path:S+'/g_gunner.png'});
+const turn=async(C,r,sweep)=>{const from=sweep>0?-1.2:1.2;await put('right',[C[0]+Math.sin(from)*r,C[1]+Math.cos(from)*r,C[2]]);await btn('right','squeeze',1);
+  const n=Math.ceil(Math.abs(sweep)/0.5);for(let i=1;i<=n;i++){const a=from+sweep*i/n;await ev((t)=>moveTo('right',t),[C[0]+Math.sin(a)*r,C[1]+Math.cos(a)*r,C[2]]);await wait(90);}
+  await btn('right','squeeze',0);};
+const t0=await ev(()=>app.crew.gunnery.train);
+await turn(G.train.pos,G.train.r,2.4); const t1=await ev(()=>app.crew.gunnery.train);
+ok('旋回の輪を右へ回すと砲塔が右へ回る', t1-t0>0.09, t0.toFixed(3)+'→'+t1.toFixed(3));
+const e0=await ev(()=>app.crew.gunnery.elev);
+await turn(G.elev.pos,G.elev.r,2.4); const e1=await ev(()=>app.crew.gunnery.elev);
+ok('仰角の輪を右へ回すと砲身が上がる', e1-e0>0.006, e0.toFixed(4)+'→'+e1.toFixed(4));
+await park();
+await ev(()=>{const g=app.crew.gunnery;g.train=g.solution.train;g.elev=g.solution.elev;app.gunroom.train.angle=g.train/(20*Math.PI/180)*Math.PI*2;app.gunroom.elev.angle=g.elev/(1.5*Math.PI/180)*Math.PI*2;}); await wait(1500);
+ok('合わせると手引きが撃てと出る', await ev(()=>app.crew.guide.startsWith('照準よし')), await ev(()=>app.crew.guide));
+await p.screenshot({path:S+'/g_aimed.png'});
+await grab([G.trigger[0],G.trigger[1]+0.03,G.trigger[2]]);
+ok('引き金を握ると撃つ', await ev(()=>lines.includes('てー')&&sounds>0&&app.crew.gunnery.guns.every(x=>!x.loaded)));
+await park(); await until(()=>lines.some(t=>/弾着|命中|挟叉/.test(t))); ok('弾着が知らされる', await ev(()=>lines.some(t=>/弾着|命中|挟叉/.test(t))), await ev(()=>lines.filter(t=>/弾着|命中|挟叉/.test(t)).join(' ')));
+
+await ev(()=>app.possess('loader')); await wait(1800); await look(0,-0.55);
+ok('装弾手に憑依', await ev(()=>app.crew.role==='loader'&&app.zone==='turret'));
+await ev(()=>{const g=app.crew.gunnery;g.guns.forEach(x=>{x.loaded=false;x.shell=x.charge=false;});g.open=false;});
+await p.screenshot({path:S+'/g_loader.png'});
+const tray=(i)=>[G.breech[i][0],G.breech[i][1]+0.02,G.breech[i][2]+0.12];
+await carry(G.shell,tray(1)); ok('弾丸を掴んで装填台へ置く', await ev(()=>app.crew.gunnery.guns[1].shell));
+await carry(G.charge,tray(1)); ok('装薬を置く', await ev(()=>app.crew.gunnery.guns[1].charge));
+await park(); await p.screenshot({path:S+'/g_tray.png'});
+await grab([G.breech[1][0]-0.27,G.breech[1][1]+0.17,G.breech[1][2]+0.04]); ok('装填レバーで込める', await ev(()=>app.crew.gunnery.guns[1].loaded));
+await carry(G.shell,tray(0)); await carry(G.charge,tray(0)); await grab([G.breech[0][0]+0.27,G.breech[0][1]+0.17,G.breech[0][2]+0.04]);
+ok('2門とも込めると知らせる', await ev(()=>app.crew.gunnery.guns.every(x=>x.loaded)&&lines.includes('装填よし')));
+
+await ev(()=>app.possess('torpedo')); await wait(2000); await look(0,-0.35);
+s=await state(); ok('魚雷員に憑依', s.zone==='deck'&&await ev(()=>app.crew.role==='torpedo'), JSON.stringify(s));
+await until(()=>lines.some(t=>t.endsWith('魚雷戦'))); ok('艦長が魚雷戦を命じる', await ev(()=>lines.some(t=>t.endsWith('魚雷戦'))));
+const W=P.torpedo_stand.wheel;
+const m0=await ev(()=>app.crew.gunnery.mountTrain);
+await turn(W.pos,W.r,2.4); const m1=await ev(()=>app.crew.gunnery.mountTrain); ok('輪を回すと発射管が回る', m1-m0>0.09, m0.toFixed(3)+'→'+m1.toFixed(3));
+await park(); await p.screenshot({path:S+'/g_stand.png'});
+await ev(()=>{const g=app.crew.gunnery;g.spawnTarget(app.crew.ship,1.5,1500);}); await wait(500);
+await ev(()=>{const g=app.crew.gunnery;g.mountTrain=g.torpedoSolution;app.gunroom.tubes.angle=g.mountTrain/(20*Math.PI/180)*Math.PI*2;}); await wait(1200);
+const L=P.torpedo_stand.lever;
+await grab([L[0],L[1]+0.03,L[2]]); await wait(3000);
+ok('発射梃を握ると魚雷が出る', await ev(()=>app.crew.gunnery.torpedoes.length>0&&app.crew.gunnery.mounts.every(m=>m.tubes===0)));
+await park(); await look(-1.2,0); await wait(1500); await p.screenshot({path:S+'/g_launch.png'});
+
+await ev(()=>app.possess('captain')); await wait(1800);
+await ev(()=>app.placeAt(V().set(6.0-1.6,2.75,-2))); await wait(400);
+await ev(()=>{const g=app.crew.gunnery;g.spawnTarget(app.crew.ship,1.4,1200);app.crew.orderGun(true);});
+await look(-1.35,0); await until(()=>app.crew.gunnery.shells.length>0); await p.screenshot({path:S+'/g_fire.png'});
+await wait(1800); await p.screenshot({path:S+'/g_splash.png'});
+ok('艦長の号令で AI が撃つ', await ev(()=>app.crew.gunnery.open));
+await look(0.6,0.05); await wait(500); await p.screenshot({path:S+'/g_turret.png'});
+console.log(JSON.stringify(await ev(()=>({calls:app.renderer.info.render.calls,tris:app.renderer.info.render.triangles}))));
+await done();

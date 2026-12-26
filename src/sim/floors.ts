@@ -7,6 +7,8 @@ export interface Floor {
   poly: [number, number][];
   holes: [number, number][][];
   outdoor?: boolean;
+  /** その床がある部屋。甲板と艦橋は無し */
+  room?: 'turret';
 }
 
 /** 一度に上り下りできる高さの差 */

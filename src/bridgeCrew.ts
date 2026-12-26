@@ -2,6 +2,7 @@ import type { ShipAudio } from './audio/audio';
 import { telegraphAngle } from './render/instruments';
 import { DEG, KNOT } from './sim/constants';
 import { burnersFor, Machinery, steamDemand } from './sim/machinery';
+import { bearingOf, type GunEvent, Gunnery, mountInArc, wrapPi } from './sim/gunnery';
 import { type Contact, contactRange, Contacts, relativeBearing, reportSpeech } from './sim/contacts';
 import { CaptainAI, heading3, helmOrderSpeech, HelmsmanAI, type RoleId, ROLES, type Speech, speedOrderSpeech } from './sim/crew';
 import { type HelmOrder, SPEED_ORDERS, type SpeedOrder, speedOrder } from './sim/orders';
@@ -18,12 +19,18 @@ export class BridgeCrew {
   readonly reply: [number, number] = [telegraphAngle(6), telegraphAngle(6)];
   caption: { text: string; who: string; until: number } | null = null;
   readonly contacts = new Contacts();
+  readonly gunnery = new Gunnery();
+  /** 弾着や発射を画面と音へ伝える */
+  onGun: (e: GunEvent) => void = () => {};
+  /** AI の艦長が自分で出した命令。持ち場を抜けたら取り下げる */
+  private auto = { gun: false, torpedo: false };
   readonly machinery = new Machinery(this.ship);
   /** 機関室へ届いた速力（左右）。SPEED_ORDERS の番号 */
   readonly engineOrder: [number, number] = [6, 6];
   private engineAt: [number, number] = [6, 6];
   private trouble = { steam: 0, smoke: 0, reply: 0, rpm: 0 };
   private safety = false;
+  private launchSaid = false;
   /** AI の見張員が、次に報告するまでの時間 */
   private spot: { id: number; t: number } | null = null;
   private helmsman = new HelmsmanAI();
@@ -169,9 +176,70 @@ export class BridgeCrew {
       this.helmOrder = { kind: 'steady', heading: this.ship.heading };
       this.after(0.7, () => this.say({ who: 'helmsman', text: '操艦、お返しします', voice: ['you_have'] }));
     }
+    const gun = role === 'gunner' || role === 'loader';
+    if (gun && !this.gunnery.open) {
+      this.orderGun(true, 2.2);
+      this.auto.gun = true;
+    } else if (!gun && this.auto.gun) this.orderGun(false, 0.7);
+    if (role === 'torpedo') {
+      this.orderTorpedo(true, 2.2);
+      this.auto.torpedo = true;
+    } else if (this.auto.torpedo) this.orderTorpedo(false, 0.7);
     // 抜けた持ち場は AI がいまの号令で引き継ぐ
     if (role !== 'helmsman') this.helmsman.give(this.helmOrder);
     if (role !== 'telegraph') this.after(1.2, () => this.role !== 'telegraph' && this.moveLevers(SPEED_ORDERS.indexOf(this.speed)));
+  }
+
+  private targetSide(): 'r' | 'l' {
+    const g = this.gunnery;
+    const t = g.target ?? g.spawnTarget(this.ship);
+    return bearingOf(this.ship, t.x, t.z) >= 0 ? 'r' : 'l';
+  }
+  /** 撃ち方始め・やめ */
+  orderGun(open: boolean, delay = 0): void {
+    this.gunnery.open = open;
+    this.auto.gun = false;
+    const side = open ? this.targetSide() : 'r';
+    this.after(delay, () => {
+      if (this.gunnery.open !== open) return;
+      this.say(open
+        ? { who: 'captain', text: `${side === 'r' ? '右' : '左'}砲戦、撃ち方始め`, voice: [`gun_${side}`, 'open_fire'] }
+        : { who: 'captain', text: '撃ち方やめ', voice: ['cease_fire'] });
+    });
+  }
+  /** 魚雷戦の用意と取りやめ */
+  orderTorpedo(on: boolean, delay = 0): void {
+    const g = this.gunnery;
+    g.torpedoOrder = g.torpedoReady = on;
+    this.auto.torpedo = false;
+    if (!on) return;
+    const side = this.targetSide();
+    this.after(delay, () => {
+      if (g.torpedoReady) this.say({ who: 'captain', text: `${side === 'r' ? '右' : '左'}魚雷戦`, voice: [`torp_${side}`] });
+    });
+  }
+  /** 引き金。装填の済んだ砲が無ければ何も起きない */
+  fireGuns(): boolean {
+    return this.gunnery.fire(this.ship);
+  }
+
+  private stepGunnery(dt: number): void {
+    const g = this.gunnery;
+    const events = g.step(this.ship, dt, { gun: this.role !== 'gunner', load: this.role !== 'loader', torpedo: this.role !== 'torpedo' });
+    for (const e of events) {
+      this.onGun(e);
+      if (e.type === 'fire') this.say({ who: 'gunner', text: 'てー', voice: ['te'] });
+      else if (e.type === 'spot') this.say(spotSpeech(e.range, e.side, e.hit));
+      else if (e.type === 'sunk') this.after(1.4, () => this.say({ who: 'lookout', text: '標的、撃沈', voice: ['sunk'] }));
+      else if (e.type === 'loaded' && this.role === 'loader') this.say({ who: 'loader', text: '装填よし', voice: ['loaded'] });
+      else if (e.type === 'launch' && !this.launchSaid) {
+        this.launchSaid = true;
+        this.say({ who: 'torpedo', text: '発射始め', voice: ['launch'] });
+        this.after(12, () => { this.launchSaid = false; });
+      } else if (e.type === 'hit' && e.torpedo) this.say({ who: 'lookout', text: '魚雷、命中', voice: ['hit'] });
+      else if (e.type === 'torpedo_miss') this.say({ who: 'lookout', text: '魚雷、外れた', voice: ['torp_miss'] });
+      else if (e.type === 'reloaded') this.say({ who: 'torpedo', text: '次発装填終わり', voice: ['reloaded'] });
+    }
   }
 
   step(dt: number): void {
@@ -197,6 +265,7 @@ export class BridgeCrew {
     }
     this.stepMachinery(dt);
     stepShip(s, dt);
+    this.stepGunnery(dt);
     this.stepLookout(dt);
     if (this.caption && this.caption.until < this.time) this.caption = null;
   }
@@ -250,6 +319,36 @@ export class BridgeCrew {
       if (m.smoke < 0) return `${head}。白煙。送風を絞る`;
       return `${head}。このまま保つ`;
     }
+    const g = this.gunnery;
+    const turn = (e: number) => `${e > 0 ? '右' : '左'}へ${Math.abs(e / DEG) < 2 ? Math.abs(e / DEG).toFixed(1) : Math.round(Math.abs(e / DEG))}度`;
+    if (this.role === 'gunner') {
+      const sol = g.solution;
+      if (!sol) return '次の的を待つ';
+      const dt = wrapPi(sol.train - g.train);
+      const de = sol.elev - g.elev;
+      if (Math.abs(dt) > 0.3 * DEG) return `左の輪で旋回の針を中央へ（${turn(dt)}）`;
+      if (Math.abs(de) > 0.06 * DEG) return `右の輪で仰角の針を中央へ（${de > 0 ? '右に回して上げる' : '左に回して下げる'}）`;
+      return g.guns.some((x) => x.loaded) ? '照準よし。引き金を握って撃つ' : '照準よし。装填を待つ';
+    }
+    if (this.role === 'loader') {
+      const i = g.guns.findIndex((x) => !x.loaded);
+      if (i < 0) return '装填よし。撃つのを待つ';
+      const x = g.guns[i];
+      const side = i ? '右' : '左';
+      if (!x.shell) return `右の台の弾丸を、${side}の砲の装填台へ`;
+      if (!x.charge) return `左の台の装薬を、${side}の砲の装填台へ`;
+      return `${side}の装填レバーを握る`;
+    }
+    if (this.role === 'torpedo') {
+      if (!g.mounts.some((m) => m.tubes)) {
+        const wait = Math.max(...g.mounts.map((m) => m.reload));
+        return wait > 0 ? `次発装填中（あと${Math.ceil(wait)}秒）` : '魚雷を撃ち尽くした。艦長の号令パネルで的を出し直す';
+      }
+      if (g.torpedoSolution === null) return '次の的を待つ';
+      const e = wrapPi(g.torpedoSolution - g.mountTrain);
+      if (Math.abs(e) > 0.3 * DEG) return `輪を回して発射管を${turn(e)}`;
+      return mountInArc(g.mountTrain) ? '照準よし。赤い発射梃を握る' : '舷側へ向くまで撃てない';
+    }
     if (this.role === 'lookout') {
       const c = this.contacts.list.find((x) => !x.reported);
       if (!c) return '望遠鏡を握って向きを変え、水平線を見張る';
@@ -264,4 +363,14 @@ export class BridgeCrew {
     const r = Math.round(s.rudder / DEG);
     return `針路 ${heading3(s.heading / DEG)}　速力 ${Math.abs(s.u / KNOT).toFixed(1)}節　舵 ${r === 0 ? '中央' : `${r > 0 ? '右' : '左'}${Math.abs(r)}`}`;
   }
+}
+
+/** 弾着の観測。近弾か遠弾か、左右にそれたかを知らせる */
+function spotSpeech(range: number, side: number, hit: boolean): Speech {
+  if (hit) return { who: 'lookout', text: '命中', voice: ['hit'] };
+  if (!range && !side) return { who: 'lookout', text: '挟叉', voice: ['straddle'] };
+  const words: string[] = [], voice: string[] = [];
+  if (range) { words.push(range > 0 ? '遠' : '近'); voice.push(range > 0 ? 'spot_far' : 'spot_near'); }
+  if (side) { words.push(side > 0 ? '右' : '左'); voice.push(range ? (side > 0 ? 'migi' : 'hidari') : side > 0 ? 'spot_right' : 'spot_left'); }
+  return { who: 'lookout', text: `弾着、${words.join('、')}`, voice };
 }

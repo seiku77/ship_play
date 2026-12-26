@@ -18,6 +18,9 @@ export const DIAL_INFO: Record<string, DialInfo> = {
   telegraph_stbd: { title: '速力通信器（右舷機）', note: '機関室へ速力を伝える。把手を号令の位置へ回す' },
   order_port: { title: '応答器（左舷機）', note: '赤い針が艦橋の号令。把手を同じ位置へ回して応答する' },
   order_stbd: { title: '応答器（右舷機）', note: '赤い針が艦橋の号令。把手を同じ位置へ回して応答する' },
+  train: { title: '旋回の基針', note: '赤い針は方位盤の指示とのずれ。針の向いた方へ輪を回し、中央に合わせる' },
+  elev: { title: '仰角の基針', note: '赤い針は方位盤の指示とのずれ。右に傾いたら輪を右へ回す' },
+  torpedo: { title: '発射管の照準', note: '赤い針は狙う向きとのずれ。針の向いた方へ輪を回し、中央に合わせる' },
   steam: { title: '蒸気圧力計', note: '缶の蒸気の圧力。定格は 30。下がると回転が伸びず、上がりすぎると安全弁が吹く' },
   fan: { title: '送風圧力計', note: '火炉へ送る空気の強さ。噴燃器の本数に合わせる' },
   oil: { title: '噴燃器の本数', note: '火を点けている噴燃器の数。多いほど蒸気を多く作る' },
@@ -148,7 +151,19 @@ const rudderDraw: Draw = (g) => {
   g.fillText('取舵', -R * 0.42, R * 0.52);
   g.fillText('面舵', R * 0.42, R * 0.52);
 };
+/** ずれを示す文字盤。針が真上なら指示どおり */
+const followFace = (title: string): Draw => (g) => {
+  plate(g, CREAM);
+  g.strokeStyle = g.fillStyle = INK;
+  for (let a = -135; a <= 135; a += 15) tick(g, a * DEG, a ? 0.86 : 0.72, 0.95, a ? 4 : 16);
+  label(g, '左', -135 * DEG, 0.66, 54);
+  label(g, '右', 135 * DEG, 0.66, 54);
+  g.font = `600 46px ${FONT}`;
+  g.fillText(title, 0, R * 0.5);
+};
+
 const FACES: Record<string, Draw> = {
+  train: followFace('旋回'), elev: followFace('仰角'), torpedo: followFace('射角'),
   rudder: rudderDraw,
   rpm_port: gauge('左舷 回転', 400, 100, 20, -A, A, 200), rpm_stbd: gauge('右舷 回転', 400, 100, 20, -A, A, 200),
   log: gauge('速力 節', 40, 10, 2, -A, A), clock: clockFace, clino: clinoFace,
@@ -222,8 +237,10 @@ export class Instruments {
     for (const m of this.mats) m.emissiveIntensity = night * 0.32;
   }
 
-  update(s: ShipState, roll: number, hour: number, reply: [number, number], plant: { pressure: number; fan: number; lit: number; order: [number, number] }): void {
+  update(s: ShipState, roll: number, hour: number, reply: [number, number], plant: { pressure: number; fan: number; lit: number; order: [number, number] }, aim: { train: number; elev: number; torpedo: number }): void {
     const span = 2 * A;
+    // 小さなずれほど大きく振れるようにする
+    const follow = (e: number, full: number) => -Math.sign(e) * Math.sqrt(Math.min(1, Math.abs(e) / full)) * A;
     const clampRpm = (v: number) => -(-A + ((Math.max(-200, Math.min(400, v)) + 200) / 600) * span);
     for (const { kind, obj } of this.needles) {
       let a = 0;
@@ -243,6 +260,9 @@ export class Instruments {
       else if (kind === 'steam') a = -(-A + (plant.pressure / 40) * span);
       else if (kind === 'fan') a = -(-A + plant.fan * span);
       else if (kind === 'oil') a = -(-A + (plant.lit / 8) * span);
+      else if (kind === 'train') a = follow(aim.train, 20 * DEG);
+      else if (kind === 'elev') a = follow(aim.elev, 4 * DEG);
+      else if (kind === 'torpedo') a = follow(aim.torpedo, 20 * DEG);
       obj.rotation.z = a;
     }
   }

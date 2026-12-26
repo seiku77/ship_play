@@ -12,47 +12,6 @@ def _prism(n):
     return [q[::-1] for q in f]
 
 
-def turret(z, thin, x, y, zp, facing):
-    """12.7cm 連装砲 C 型。facing=-1 で艦首向き"""
-    m = T(x, y, zp) @ (R("Y", 0) if facing < 0 else R("Y", 180))
-    lathe(z, "gray", (0, -0.6, 0), [(1.75, 0), (1.75, 0.75)], n=28, m=m)
-    # 砲室。前面は寝かせ、後方は角を落とす
-    w, h = 1.95, 2.35
-    prof = [(-2.0, 0.12), (-2.15, 0.95), (-1.05, h), (1.9, h), (2.35, 1.9), (2.35, 0.12)]
-    v = [(s * (w if p[1] < 1.6 else w - 0.18), p[1], p[0]) for s in (-1, 1) for p in prof]
-    n = len(prof)
-    z.add(v, _prism(n), "gray", m=m)
-    for s in (-1, 1):
-        # 砲身と防水布
-        lathe(z, "canvas", (0, 0, 0), [(0.36, 0), (0.33, 0.3), (0.2, 0.62)], n=12,
-              m=m @ T(s * 0.62, 1.42, -1.62) @ R("X", 180) @ R("X", 5) , axis="z")
-        a = Vector((s * 0.62, 1.42, -1.6))
-        d = Vector((0, 0.03, -1)).normalized()
-        tube(z, "gray", a, a + d * 2.6, 0.17, 0.135, n=14, m=m)
-        tube(z, "gray", a + d * 2.6, a + d * 5.7, 0.135, 0.1, n=14, m=m)
-        tube(z, "black", a + d * 5.69, a + d * 5.705, 0.064, n=12, m=m)
-        box(z, "gray", (s * 1.25, h + 0.08, 0.3), (0.5, 0.2, 0.7), m)
-        box(z, "gray", (s * 1.98, 1.25, 0.9), (0.06, 1.4, 0.75), m)
-        for k in range(6):
-            tube(thin, "gray", (s * 1.98 + s * 0.05, 0.35 + k * 0.32, 1.75), (s * 1.98 + s * 0.05, 0.35 + k * 0.32, 2.1), 0.013, n=4, m=m)
-
-
-def torpedo_tubes(z, x, y, zp, facing):
-    """九二式 61cm 4 連装発射管"""
-    m = T(x, y, zp) @ (R("Y", 0) if facing < 0 else R("Y", 180))
-    lathe(z, "gray", (0, 0, 0), [(1.7, 0), (1.7, 0.35), (1.3, 0.42)], n=28, m=m)
-    for i in range(4):
-        cx = (i - 1.5) * 0.76
-        tube(z, "gray", (cx, 0.85, -4.6), (cx, 0.85, 4.0), 0.345, n=16, m=m)
-        tube(z, "black", (cx, 0.85, -4.62), (cx, 0.85, -4.6), 0.31, n=16, m=m)
-        for k in (-3.6, -2.2, 2.6, 3.6):
-            tube(z, "gray", (cx, 0.85, k), (cx, 0.85, k + 0.1), 0.38, n=16, m=m)
-    prof = [(-1.7, 0.45), (-1.7, 1.7), (-1.0, 2.35), (1.5, 2.35), (1.9, 1.9), (1.9, 0.45)]
-    n = len(prof)
-    v = [(s * 1.68, p[1], p[0]) for s in (-1, 1) for p in prof]
-    z.add(v, _prism(n), "gray", m=m)
-
-
 def funnel(z, thin, zp, y0, y1, rx, rz, rake, n=28):
     d = (y1 - y0) * rake
     prof = [(0, 1.0), (0.93, 1.0), (0.93, 1.05), (0.96, 1.05), (0.96, 1.0), (1.0, 1.0)]
@@ -133,7 +92,6 @@ def build(z, thin, decals):
                 tube(z, "gray", (s * (hull.edge(bz, fc) - 0.45), fc(bz), bz + q), (s * (hull.edge(bz, fc) - 0.45), fc(bz) + 0.4, bz + q), 0.1, n=10)
     tube(z, "gray", (0, fc(-58.4), -58.4), (0, fc(-58.4) + 2.6, -58.5), 0.045, n=6)
 
-    turret(z, thin, 0, fc(-38.5) + 0.1, -38.5, -1)
 
     # --- 1 番煙突まわり（上甲板の上構） ---
     y = md(-8)
@@ -144,7 +102,6 @@ def build(z, thin, decals):
         box(z, "gray", (s * 3.15, y + 1.05, -9.5), (1.55, 1.5, 9.0))
         lathe(z, "gray", (s * 1.6, y + 2.0, -5.8), [(0.28, 0), (0.28, 0.9), (0.5, 1.15), (0.5, 1.4), (0, 1.5)], n=14)
     slab(z, "steel_deck", "gray", [(-2.4, -5.4), (2.4, -5.4), (2.4, 1.0), (-2.4, 1.0)], y, y + 0.85)
-    torpedo_tubes(z, 0, y + 0.85, -1.9, -1)
 
     # --- 2 番煙突と機銃台 ---
     y = md(5)
@@ -175,13 +132,10 @@ def build(z, thin, decals):
     # --- 2 番発射管 ---
     y = md(19)
     slab(z, "steel_deck", "gray", [(-2.0, 17.0), (2.0, 17.0), (2.0, 21.2), (-2.0, 21.2)], y, y + 0.3)
-    torpedo_tubes(z, 0, y + 0.3, 19.2, 1)
 
     # --- 後部上構と 2・3 番砲塔 ---
     y = md(33)
     slab(z, "steel_deck", "gray", [(-1.9, 25.5), (1.9, 25.5), (2.35, 27), (2.35, 36.2), (1.5, 38.6), (-1.5, 38.6), (-2.35, 36.2), (-2.35, 27)], y, y + 2.35)
-    turret(z, thin, 0, y + 2.45, 34.2, 1)
-    turret(z, thin, 0, md(43.8) + 0.1, 43.8, 1)
     box(z, "gray", (0, y + 3.2, 29.2), (2.6, 1.75, 2.6))
     for s in (-1, 1):
         for q in (27.6, 30, 32.4):

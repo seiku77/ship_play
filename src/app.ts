@@ -1,10 +1,12 @@
 import * as THREE from 'three';
 import { ShipAudio } from './audio/audio';
 import { BridgeCrew } from './bridgeCrew';
+import { GunneryRoom } from './gunneryRoom';
 import { Lookout } from './lookout';
 import { MachineryRoom } from './machineryRoom';
 import { createSky, Environment, makeNoiseTexture } from './render/environment';
 import { DIAL_INFO, Instruments, telegraphAngle } from './render/instruments';
+import { GunFx } from './render/gunfx';
 import { Ocean } from './render/ocean';
 import { ShipModel, type XYZ, type Zone } from './render/shipModel';
 import { FunnelSmoke } from './render/smoke';
@@ -13,6 +15,7 @@ import { type RoleId, ROLES } from './sim/crew';
 import { floorAt, floorHeight } from './sim/floors';
 import { SEA_STATES, ShipMotion, WaveField } from './sim/waves';
 import { DEG } from './sim/constants';
+import { type GunEvent, rangeOf, wrapPi } from './sim/gunnery';
 import { createMenu } from './ui/menu';
 import { Label, Panel } from './ui/panel';
 import { type Grabbable, LeverGrab, RailGrab, WheelGrab } from './xr/grab';
@@ -84,6 +87,10 @@ export class App {
   private seaQuat = new THREE.Quaternion();
   zone: Zone = 'deck';
   room!: MachineryRoom;
+  gunroom!: GunneryRoom;
+  private gunfx!: GunFx;
+  /** 外の明るさ。下の部屋にいる間に、照準の像を描くために覚えておく */
+  private outdoor = { sun: 0, hemi: 0, sky: new THREE.Color(), ground: new THREE.Color() };
   /** 煙突の上端（外形の寸法から） */
   private smoke = new FunnelSmoke([new THREE.Vector3(0, 13.8, -9.45), new THREE.Vector3(0, 12.8, 9.65)]);
   private wind = new THREE.Vector3();
@@ -172,6 +179,7 @@ export class App {
     const v = (p: XYZ) => new THREE.Vector3(...p);
     const lines: [THREE.Vector3, THREE.Vector3][] = l.rails.map(([a, b]) => [v(a), v(b)]);
     for (const d of l.ladders) {
+      if (d.door) continue;
       for (const s of [-1, 1]) lines.push([new THREE.Vector3(d.x + (s * d.w) / 2, d.y0, d.z), new THREE.Vector3(d.x + (s * d.w) / 2, d.y1, d.z)]);
       for (let y = d.y0 + 0.3; y < d.y1; y += 0.3) lines.push([new THREE.Vector3(d.x - d.w / 2, y, d.z), new THREE.Vector3(d.x + d.w / 2, y, d.z)]);
     }
@@ -188,7 +196,16 @@ export class App {
       this.pulse(g, k, 30);
     } });
     this.scene.add(this.smoke.group);
-    this.grabbables = [this.wheel, ...this.levers, ...this.lookout.binoculars, ...this.room.grabbables, rail];
+    this.gunroom = new GunneryRoom(this.crew, m, { click: (g, k) => {
+      this.audio.click(1.1);
+      this.pulse(g, k, 35);
+    } });
+    this.scene.add(this.gunroom.sight.group);
+    this.gunfx = new GunFx(m);
+    this.scene.add(this.gunfx.ship);
+    this.ocean.group.add(this.gunfx.sea);
+    this.crew.onGun = (e) => this.onGun(e);
+    this.grabbables = [this.wheel, ...this.levers, ...this.lookout.binoculars, ...this.room.grabbables, ...this.gunroom.grabbables, rail];
     this.applySettings('sea');
     this.applySettings('quality');
     this.goToStation('captain');
@@ -277,6 +294,10 @@ export class App {
     this.hemi.groundColor.copy(this.hemi.color).multiplyScalar(0.62);
     this.hemi.intensity = e.ambient * 2.5;
     this.instruments.setGlow(e.night);
+    this.outdoor.sun = this.sun.intensity;
+    this.outdoor.hemi = this.hemi.intensity;
+    this.outdoor.sky.copy(this.hemi.color);
+    this.outdoor.ground.copy(this.hemi.groundColor);
     if (this.zone !== 'deck') {
       // 下の部屋は日が差さず、電灯だけで照らす
       this.sun.intensity = 0;
@@ -291,17 +312,56 @@ export class App {
     const at = this.headPos();
     at.y = this.floorY + 2;
     const d = (p: XYZ) => at.distanceTo(new THREE.Vector3(...p));
-    const lamp = this.model.layout.lamps.reduce((a, b) => (d(b) < d(a) ? b : a));
+    // 砲塔の中の灯りは、中にいるときだけ使う
+    const lamps = this.model.layout.lamps.filter((p) => this.inTurret(p[0], p[2], p[1] - 2) === (this.zone === 'turret'));
+    const lamp = lamps.reduce((a, b) => (d(b) < d(a) ? b : a));
     if (this.zone === 'deck') this.model.setLamp(this.env.night, lamp);
     else this.model.setLamp(1, lamp, 6);
   }
+  private inTurret(x: number, z: number, y: number): boolean {
+    const p = this.model.layout.parts.gunroom;
+    return Math.abs(x) < 2 && z > p.front - 0.1 && z < p.front + 4.5 && Math.abs(y - p.floor) < 0.4;
+  }
   private updateZone(): void {
-    const zone: Zone = this.floorY > 0 ? 'deck' : this.headPos().z > 6 ? 'engine' : 'boiler';
+    const head = this.headPos();
+    const zone: Zone = this.floorY <= 0 ? (head.z > 6 ? 'engine' : 'boiler') : this.inTurret(head.x, head.z, this.floorY) ? 'turret' : 'deck';
     if (zone === this.zone) return;
     this.zone = zone;
-    for (const [name, g] of Object.entries(this.model.zones)) g.visible = name === zone;
-    this.ocean.group.visible = this.sky.visible = this.smoke.group.visible = zone === 'deck';
+    this.showZone(zone);
+    this.shadowDir.set(0, 0, 0);
     this.refreshEnv();
+  }
+  private showZone(zone: Zone): void {
+    for (const [name, g] of Object.entries(this.model.zones)) g.visible = name === zone;
+    this.ocean.group.visible = this.sky.visible = this.smoke.group.visible = this.gunfx.ship.visible = zone === 'deck';
+  }
+  /** 砲塔の中から照準の像を描く間だけ、外を見える状態にする */
+  private drawSight(): void {
+    const sun = this.sun.intensity, hemi = this.hemi.intensity;
+    const sky = this.hemi.color.clone(), ground = this.hemi.groundColor.clone();
+    this.showZone('deck');
+    this.sun.intensity = this.outdoor.sun;
+    this.hemi.intensity = this.outdoor.hemi;
+    this.hemi.color.copy(this.outdoor.sky);
+    this.hemi.groundColor.copy(this.outdoor.ground);
+    this.gunroom.sight.render(this.renderer, this.scene);
+    this.showZone(this.zone);
+    this.sun.intensity = sun;
+    this.hemi.intensity = hemi;
+    this.hemi.color.copy(sky);
+    this.hemi.groundColor.copy(ground);
+  }
+
+  private onGun(e: GunEvent): void {
+    this.gunfx.event(e, this.crew.ship);
+    const inside = this.zone !== 'deck';
+    if (e.type === 'fire') {
+      this.audio.boom(inside ? 0.55 : 0.8, 0, inside);
+      for (const h of this.hands.states) h.pulse(this.zone === 'turret' ? 1 : 0.35, 90);
+    } else if (e.type === 'hit') {
+      const d = rangeOf(this.crew.ship, e.x, e.z);
+      this.audio.boom(e.torpedo ? 0.5 : 0.22, d / 340, true);
+    }
   }
 
   // --- 移動と憑依 ---
@@ -361,6 +421,8 @@ export class App {
       const p = this.model.layout.stations[r.id].pos;
       if (Math.abs(p[1] - this.floorY) > 0.5) continue;
       if (Math.hypot(p[0] - head.x, p[2] - head.z) > 6) continue;
+      // 砲塔の壁越しには選べない
+      if (this.inTurret(p[0], p[2], p[1]) !== (this.zone === 'turret')) continue;
       const d = Math.sqrt(ray.distanceSqToSegment(new THREE.Vector3(p[0], p[1] + 0.2, p[2]), new THREE.Vector3(p[0], p[1] + 1.65, p[2]), a));
       const t = a.sub(ray.origin).length();
       if (d < 0.27 && t < bestT) {
@@ -373,8 +435,9 @@ export class App {
     // 梯子を指すと、上の階・下の階へ移る
     const on = new THREE.Vector3();
     for (const d of l.ladders) {
-      const low = Math.abs(this.floorY - d.bottom[1]) < 0.6;
-      if (!low && Math.abs(this.floorY - d.top[1]) >= 0.6) continue;
+      // 扉は高さがほぼ同じなので、内か外かで行き先を決める
+      const low = d.door ? this.zone !== 'turret' : Math.abs(this.floorY - d.bottom[1]) < 0.6;
+      if (d.door ? Math.abs(this.floorY - d.bottom[1]) >= 0.6 : !low && Math.abs(this.floorY - d.top[1]) >= 0.6) continue;
       const dist = Math.sqrt(ray.distanceSqToSegment(new THREE.Vector3(d.x, d.y0, d.z), new THREE.Vector3(d.x, d.y1, d.z), on));
       const t = on.distanceTo(ray.origin);
       if (dist < 0.35 && t < 8 && t < bestT && head.distanceTo(on) < 8) {
@@ -385,6 +448,7 @@ export class App {
     }
     if (best) return best;
     for (const f of l.floors) {
+      if ((f.room === 'turret') !== (this.zone === 'turret')) continue;
       // 甲板は傾いているので、当たった場所の高さで引き直す
       let y = floorHeight(f, head.z);
       let t = 0;
@@ -720,7 +784,7 @@ export class App {
       return;
     }
     // 床の無いところで離したら、近い梯子の上か下へ降ろす
-    const ends = l.ladders.flatMap((d) => [d.bottom, d.top]);
+    const ends = l.ladders.filter((d) => !d.door).flatMap((d) => [d.bottom, d.top]);
     const near = (p: XYZ) => Math.hypot(p[0] - h.x, p[2] - h.z) + Math.abs(p[1] - feet) * 2;
     const go = new THREE.Vector3(...ends.reduce((a, b) => (near(b) < near(a) ? b : a)));
     this.floorY = go.y;
@@ -754,6 +818,7 @@ export class App {
     this.updateLabels(dt);
     this.updateFade(dt);
     this.lookout.render(this.renderer, this.scene);
+    if (this.gunroom.sightDue) this.drawSight();
     this.renderer.render(this.scene, this.camera);
   }
 
@@ -779,6 +844,7 @@ export class App {
     this.sky.matrixWorldNeedsUpdate = true;
 
     this.seaQuat.setFromRotationMatrix(this.seaMatrix);
+    const head0 = this.headPos();
 
     // 影は見ている場所のまわりだけに落とす
     const head = this.headPos();
@@ -803,7 +869,14 @@ export class App {
       o.rotation.z += (-telegraphAngle(l.index) - o.rotation.z) * (1 - Math.exp(-dt * 12));
     });
     const plant = this.crew.machinery;
-    this.instruments.update(s, this.motion.roll * k, this.settings.hour, this.crew.reply, { pressure: plant.pressure, fan: plant.fan, lit: plant.lit, order: this.crew.engineOrder });
+    const gun = this.crew.gunnery;
+    const sol = gun.solution;
+    this.instruments.update(s, this.motion.roll * k, this.settings.hour, this.crew.reply, { pressure: plant.pressure, fan: plant.fan, lit: plant.lit, order: this.crew.engineOrder }, {
+      train: sol ? wrapPi(sol.train - gun.train) : 0, elev: sol ? sol.elev - gun.elev : 0,
+      torpedo: gun.torpedoSolution === null ? 0 : wrapPi(gun.torpedoSolution - gun.mountTrain),
+    });
+    this.gunroom.update(dt, head0, this.seaQuat, this.zone);
+    this.gunfx.update(dt, gun, s, this.crew.role);
     this.room.update(dt, this.zone === 'boiler');
     if (this.zone === 'deck') {
       const w = SEA_STATES[this.settings.sea].wind;
@@ -812,7 +885,11 @@ export class App {
       this.smoke.update(dt, this.wind, plant.smoke, THREE.MathUtils.clamp(1 - this.env.night, 0, 1));
     }
     // 見えない階の計器は描かない
-    for (const d of this.instruments.dials) d.group.visible = d.y > this.floorY && d.y < this.floorY + 2.3;
+    for (const d of this.instruments.dials) {
+      // 砲塔の計器は、砲塔の中でだけ描く
+      const inside = d.kind === 'train' || d.kind === 'elev';
+      d.group.visible = d.y > this.floorY && d.y < this.floorY + 2.3 && (inside ? this.zone === 'turret' : this.zone !== 'turret');
+    }
 
     const here = floorAt(this.model.layout.floors, head.x, head.z, this.floorY)?.floor;
     const outside = here?.outdoor ? 1 : this.floorY > 9 ? THREE.MathUtils.smoothstep(head.z, -24, -22.5) * 0.75 + 0.25 : 0;

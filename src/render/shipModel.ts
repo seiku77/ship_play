@@ -8,7 +8,7 @@ export interface Layout {
   dials: { kind: string; pos: XYZ; size: number; yaw: number; pitch: number }[];
   stations: Record<RoleId, { pos: XYZ; yaw: number }>;
   floors: Floor[];
-  ladders: { x: number; z: number; y0: number; y1: number; w: number; bottom: XYZ; top: XYZ; up: string; down: string }[];
+  ladders: { x: number; z: number; y0: number; y1: number; w: number; bottom: XYZ; top: XYZ; up: string; down: string; door?: boolean }[];
   rails: [XYZ, XYZ][];
   obstacles: { y: number; x: number; z: number; r: number }[];
   parts: {
@@ -21,6 +21,13 @@ export interface Layout {
     fan: { pos: XYZ; r: number };
     valves: { pos: XYZ; r: number; id: string }[];
     responders: { pos: XYZ; pitch: number }[];
+    turrets: { pos: XYZ; yaw: number }[];
+    mounts: { pos: XYZ; yaw: number }[];
+    gunroom: {
+      floor: number; front: number; breech: XYZ[]; train: { pos: XYZ; r: number }; elev: { pos: XYZ; r: number };
+      trigger: XYZ; sight: XYZ; shell: XYZ; charge: XYZ;
+    };
+    torpedo_stand: { wheel: { pos: XYZ; r: number }; lever: XYZ };
   };
   lamps: XYZ[];
 }
@@ -130,11 +137,14 @@ function decalMaterial(mesh: THREE.Mesh, name: string): THREE.Material {
 
 export type Quality = 'smooth' | 'beauty';
 /** 一度に描く範囲。甲板より下の部屋は、入っているときだけ描く */
-export type Zone = 'deck' | 'boiler' | 'engine';
+export type Zone = 'deck' | 'boiler' | 'engine' | 'turret';
 
 export class ShipModel {
   readonly group = new THREE.Group();
-  readonly zones: Record<Zone, THREE.Group> = { deck: new THREE.Group(), boiler: new THREE.Group(), engine: new THREE.Group() };
+  readonly zones: Record<Zone, THREE.Group> = { deck: new THREE.Group(), boiler: new THREE.Group(), engine: new THREE.Group(), turret: new THREE.Group() };
+  /** 主砲塔（前から順）。swing が旋回、cradle が俯仰、barrels が後座する砲身 */
+  readonly turrets: { swing: THREE.Group; cradle: THREE.Group; barrels: THREE.Object3D; rest: number }[] = [];
+  readonly mounts: { swing: THREE.Group; rest: number }[] = [];
   /** 応答器などに複製して使う把手の原型 */
   lever!: THREE.Object3D;
   readonly wheel = new THREE.Group();
@@ -151,19 +161,22 @@ export class ShipModel {
 
   static async load(base: string, onProgress: (f: number) => void): Promise<ShipModel> {
     const tl = new THREE.TextureLoader();
-    const [layout, gltf, extAo, intAo, boilerAo, engineAo] = await Promise.all([
+    const [layout, gltf, extAo, intAo, boilerAo, engineAo, turretAo, houseAo, mountAo] = await Promise.all([
       fetch(`${base}models/layout.json`).then((r) => r.json() as Promise<Layout>),
       new GLTFLoader().loadAsync(`${base}models/yukikaze.glb`, (e) => e.total && onProgress(e.loaded / e.total)),
       tl.loadAsync(`${base}models/ext_ao.webp`), tl.loadAsync(`${base}models/int_ao.webp`),
       tl.loadAsync(`${base}models/boiler_ao.webp`), tl.loadAsync(`${base}models/engine_ao.webp`),
+      tl.loadAsync(`${base}models/turret_ao.webp`), tl.loadAsync(`${base}models/turret_house_ao.webp`), tl.loadAsync(`${base}models/tube_mount_ao.webp`),
     ]);
     const m = new ShipModel(layout);
-    for (const t of [extAo, intAo, boilerAo, engineAo]) {
+    for (const t of [extAo, intAo, boilerAo, engineAo, turretAo, houseAo, mountAo]) {
       t.flipY = false;
       t.channel = 1;
       t.anisotropy = 2;
     }
-    const ao: Record<string, THREE.Texture> = { ext: extAo, int: intAo, boiler: boilerAo, engine: engineAo };
+    const ao: Record<string, THREE.Texture> = {
+      ext: extAo, int: intAo, boiler: boilerAo, engine: engineAo, turret: turretAo, turret_house: houseAo, tube_mount: mountAo,
+    };
     // 材質ごとに分かれて読み込まれるので、名前と AO を覚えておき、画質に応じて貼り替える
     const take = (name: string) => {
       const src = gltf.scene.getObjectByName(name)!;
@@ -176,18 +189,54 @@ export class ShipModel {
           return;
         }
         m.meshes.push({ mesh: o, names: [(o.material as THREE.Material).name], ao: ao[name] });
-        o.castShadow = name === 'ext' || name === 'int';
+        o.castShadow = name === 'ext' || name === 'int' || name === 'turret_house' || name === 'tube_mount';
         o.receiveShadow = name !== 'thin';
         o.matrixAutoUpdate = false;
       });
       return src;
     };
-    const { deck, boiler, engine } = m.zones;
-    m.group.add(deck, boiler, engine);
-    boiler.visible = engine.visible = false;
+    const { deck, boiler, engine, turret } = m.zones;
+    m.group.add(deck, boiler, engine, turret);
+    boiler.visible = engine.visible = turret.visible = false;
     deck.add(take('ext'), take('int'), take('thin'), take('decals'));
     boiler.add(take('boiler'));
     engine.add(take('engine'));
+    turret.add(take('turret'));
+    // 同じ部品を何基も置くので、2 基目からは複製して塗装の対象に入れる
+    const copies = (name: string, n: number) => {
+      const first = take(name);
+      return Array.from({ length: n }, (_, i) => {
+        if (!i) return first;
+        const c = first.clone();
+        const source = m.meshes.filter((x) => first.getObjectById(x.mesh.id));
+        const meshes: THREE.Mesh[] = [];
+        c.traverse((o) => { if (o instanceof THREE.Mesh) meshes.push(o); });
+        meshes.forEach((mesh, k) => m.meshes.push({ mesh, names: source[k].names, ao: source[k].ao }));
+        return c;
+      });
+    };
+    const houses = copies('turret_house', layout.parts.turrets.length);
+    const barrels = copies('turret_barrels', layout.parts.turrets.length);
+    layout.parts.turrets.forEach((t, i) => {
+      const swing = new THREE.Group();
+      swing.position.set(...t.pos);
+      swing.rotation.y = t.yaw;
+      const cradle = new THREE.Group();
+      cradle.position.set(0, 1.42, -1.6);
+      cradle.add(barrels[i]);
+      swing.add(houses[i], cradle);
+      deck.add(swing);
+      m.turrets.push({ swing, cradle, barrels: barrels[i], rest: t.yaw });
+    });
+    const tubes = copies('tube_mount', layout.parts.mounts.length);
+    layout.parts.mounts.forEach((t, i) => {
+      const swing = new THREE.Group();
+      swing.position.set(...t.pos);
+      swing.rotation.y = t.yaw;
+      swing.add(tubes[i]);
+      deck.add(swing);
+      m.mounts.push({ swing, rest: t.yaw });
+    });
     m.wheel.position.set(...layout.parts.wheel.pos);
     m.wheel.add(take('wheel'));
     const lever = take('lever');
@@ -214,13 +263,16 @@ export class ShipModel {
       deck.add(g);
     });
     deck.add(m.wheel);
-    for (const role of ['captain', 'helmsman', 'telegraph', 'lookout', 'engine', 'boiler'] as RoleId[]) {
+    const home: Record<RoleId, THREE.Group> = {
+      captain: deck, helmsman: deck, telegraph: deck, lookout: deck, torpedo: deck, engine, boiler, gunner: turret, loader: turret,
+    };
+    for (const role of Object.keys(home) as RoleId[]) {
       const g = new THREE.Group();
       g.add(take(`crew_${role}`));
       g.position.set(...layout.stations[role].pos);
       g.rotation.y = layout.stations[role].yaw;
       m.crew[role] = g;
-      (role === 'engine' ? engine : role === 'boiler' ? boiler : deck).add(g);
+      home[role].add(g);
     }
     m.group.add(m.lamp);
     return m;
