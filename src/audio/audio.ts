@@ -98,7 +98,7 @@ export class ShipAudio {
   /** 声の高さを役ごとに少し変える */
   say(s: Speech): number {
     if (!this.ctx || !this.voice || !this.voiceOn) return 0;
-    const rate = { captain: 0.93, helmsman: 1.05, telegraph: 1.0 }[s.who];
+    const rate = { captain: 0.93, helmsman: 1.05, telegraph: 1.0, lookout: 1.1 }[s.who];
     let t = Math.max(this.ctx.currentTime + 0.02, this.queueEnd[s.who] ?? 0);
     const t0 = t;
     for (const key of s.voice) {

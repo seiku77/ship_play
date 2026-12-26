@@ -2,7 +2,7 @@ import { DEG, KNOT } from './constants';
 import { type HelmOrder, SPEED_ORDERS, type SpeedOrder, speedOrder } from './orders';
 import { angleDiff, type ShipState } from './shipDynamics';
 
-export type RoleId = 'captain' | 'helmsman' | 'telegraph';
+export type RoleId = 'captain' | 'helmsman' | 'telegraph' | 'lookout';
 export interface Role {
   id: RoleId;
   name: string;
@@ -12,6 +12,7 @@ export const ROLES: Role[] = [
   { id: 'captain', name: '艦長', note: '羅針艦橋で針路と速力を決め、号令を出す' },
   { id: 'helmsman', name: '操舵員', note: '操舵室で舵輪を回し、号令どおりに舵を取る' },
   { id: 'telegraph', name: '速力通信員', note: '速力通信器を動かし、機関室へ速力を伝える' },
+  { id: 'lookout', name: '見張員', note: '双眼望遠鏡で海を見張り、見つけたものを報告する' },
 ];
 
 /** 乗組員の発話。画面では字幕、音声では voice の連結で鳴らす */

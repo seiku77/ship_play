@@ -169,3 +169,58 @@ export class RailGrab implements Grabbable {
     if (!this.at.size) this.release();
   }
 }
+
+/** 双眼望遠鏡の旋回と俯仰。後ろの把手を左右上下に動かすと、筒の先は反対へ向く */
+export class BinocularGrab implements Grabbable {
+  yaw: number;
+  pitch = 0;
+  private last = new Map<number, { a: number; y: number }>();
+  private plane = new THREE.Plane();
+  private c = new THREE.Vector3();
+
+  constructor(private pivot: THREE.Vector3, private rest: number, private onGrab: () => void) {
+    this.yaw = rest;
+  }
+  get held(): boolean {
+    return this.last.size > 0;
+  }
+  /** 覗く位置（接眼部のすぐ後ろ） */
+  eyepiece(out: THREE.Vector3): THREE.Vector3 {
+    return out.set(Math.sin(this.yaw) * 0.3, 0.12, Math.cos(this.yaw) * 0.3).add(this.pivot);
+  }
+  reach(p: THREE.Vector3): number | null {
+    this.c.set(Math.sin(this.yaw) * 0.16, -0.03, Math.cos(this.yaw) * 0.16).add(this.pivot);
+    const d = this.c.distanceTo(p);
+    return d < 0.24 ? d * 0.5 : null;
+  }
+  project(ray: THREE.Ray, out: THREE.Vector3): THREE.Vector3 | null {
+    this.plane.set(new THREE.Vector3(0, 1, 0), -this.pivot.y);
+    return ray.intersectPlane(this.plane, out);
+  }
+  private polar(p: THREE.Vector3) {
+    return { a: Math.atan2(p.x - this.pivot.x, p.z - this.pivot.z), y: p.y };
+  }
+  start(h: HandState): void {
+    this.last.clear(); // 後から握った手が動かす
+    this.last.set(h.id, this.polar(h.grip));
+    this.onGrab();
+  }
+  move(h: HandState): boolean {
+    const from = this.last.get(h.id);
+    if (!from) return true;
+    if (!h.virtual && h.grip.distanceTo(this.pivot) > 0.9) return false;
+    const now = this.polar(h.grip);
+    if (Math.hypot(h.grip.x - this.pivot.x, h.grip.z - this.pivot.z) > 0.08) {
+      let d = now.a - from.a;
+      if (d > Math.PI) d -= 2 * Math.PI;
+      if (d < -Math.PI) d += 2 * Math.PI;
+      this.yaw = THREE.MathUtils.clamp(this.yaw + d * 0.7, this.rest - 1.75, this.rest + 1.75);
+    }
+    this.pitch = THREE.MathUtils.clamp(this.pitch - (now.y - from.y) * 0.5, -0.12, 0.3);
+    this.last.set(h.id, now);
+    return true;
+  }
+  end(h: HandState): void {
+    this.last.delete(h.id);
+  }
+}

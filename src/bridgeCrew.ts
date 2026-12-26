@@ -1,6 +1,7 @@
 import type { ShipAudio } from './audio/audio';
 import { telegraphAngle } from './render/instruments';
 import { DEG, KNOT } from './sim/constants';
+import { type Contact, contactRange, Contacts, relativeBearing, reportSpeech } from './sim/contacts';
 import { CaptainAI, heading3, helmOrderSpeech, HelmsmanAI, type RoleId, ROLES, type Speech, speedOrderSpeech } from './sim/crew';
 import { type HelmOrder, SPEED_ORDERS, type SpeedOrder, speedOrder } from './sim/orders';
 import { createShipState, stepShip, type ShipState } from './sim/shipDynamics';
@@ -15,6 +16,9 @@ export class BridgeCrew {
   /** 機関室からの応答針の角度（左右） */
   readonly reply: [number, number] = [telegraphAngle(6), telegraphAngle(6)];
   caption: { text: string; who: string; until: number } | null = null;
+  readonly contacts = new Contacts();
+  /** AI の見張員が、次に報告するまでの時間 */
+  private spot: { id: number; t: number } | null = null;
   private helmsman = new HelmsmanAI();
   private captain = new CaptainAI();
   private later: { at: number; run: () => void }[] = [];
@@ -85,6 +89,30 @@ export class BridgeCrew {
     });
   }
 
+  /** 見張りの報告。by が 'you' なら憑依中の本人が見つけた */
+  report(c: Contact): void {
+    if (c.reported) return;
+    c.reported = true;
+    this.say(reportSpeech(c.kind, relativeBearing(this.ship, c), contactRange(this.ship, c)));
+    // AI の艦長は返事をする。艦長本人のときは自分で判断する
+    if (this.role !== 'captain') this.after(2.6, () => this.say({ who: 'captain', text: 'はい', voice: ['hai'] }));
+  }
+
+  private stepLookout(dt: number): void {
+    const s = this.ship;
+    this.contacts.step(s, dt);
+    // 本人が見張員の間は任せる。見落として近づいたら、ほかの見張りが知らせる
+    const limit = this.role === 'lookout' ? 600 : 2300;
+    const c = this.contacts.list.find((x) => !x.reported && contactRange(s, x) < limit);
+    if (!c) {
+      this.spot = null;
+      return;
+    }
+    if (this.spot?.id !== c.id) this.spot = { id: c.id, t: 4 + Math.random() * 6 };
+    this.spot.t -= dt;
+    if (this.spot.t <= 0) this.report(c);
+  }
+
   possess(role: RoleId): void {
     if (role === this.role) return;
     const was = this.role;
@@ -125,6 +153,7 @@ export class BridgeCrew {
       });
     }
     stepShip(s, dt);
+    this.stepLookout(dt);
     if (this.caption && this.caption.until < this.time) this.caption = null;
   }
 
@@ -149,6 +178,13 @@ export class BridgeCrew {
     if (this.role === 'telegraph') {
       const ok = this.levers.every((l) => SPEED_ORDERS[l.index] === this.speed);
       return ok ? `${this.speed.label}を保つ` : `両方の把手を「${this.speed.label}」へ回す`;
+    }
+    if (this.role === 'lookout') {
+      const c = this.contacts.list.find((x) => !x.reported);
+      if (!c) return '望遠鏡を握って向きを変え、水平線を見張る';
+      const b = relativeBearing(s, c);
+      const area = Math.abs(b) < 20 ? '艦首の方向' : `${b > 0 ? '右舷' : '左舷'}の${Math.abs(b) < 65 ? '前方' : '横'}`;
+      return `${area}に何かある。望遠鏡の中央にとらえて報告する`;
     }
     return '';
   }

@@ -13,6 +13,7 @@ import bpy  # noqa: E402
 
 import bridge  # noqa: E402
 import crew  # noqa: E402
+import deck  # noqa: E402
 import exterior  # noqa: E402
 from kit import Zone  # noqa: E402
 
@@ -67,13 +68,15 @@ def main():
     ext, inn, thin, decals = Zone("ext"), Zone("int"), Zone("thin"), Zone("decals")
     exterior.build(ext, thin, decals)
     bridge.build(ext, inn, thin)
+    deck.build()
     obs = [z.build() for z in (ext, inn, thin, decals)]
     obs[3].hide_render = True  # 外板に密着しているので、AO に影を落とさせない
 
     parts = bridge.LAYOUT["parts"]
     movers = []
     for name, fn in (("wheel", bridge.wheel), ("lever", bridge.lever), ("crew_captain", crew.captain),
-                     ("crew_helmsman", crew.helmsman), ("crew_telegraph", crew.telegraph)):
+                     ("crew_helmsman", crew.helmsman), ("crew_telegraph", crew.telegraph),
+                     ("crew_lookout", crew.lookout), ("binocular", bridge.binocular_head)):
         z = Zone(name)
         fn(z)
         ob = z.build()

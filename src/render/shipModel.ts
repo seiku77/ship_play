@@ -1,18 +1,20 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import type { RoleId } from '../sim/crew';
+import type { Floor } from '../sim/floors';
 
 export type XYZ = [number, number, number];
 export interface Layout {
   dials: { kind: string; pos: XYZ; size: number; yaw: number; pitch: number }[];
   stations: Record<RoleId, { pos: XYZ; yaw: number }>;
-  floors: { name: string; y: number; poly: [number, number][]; holes: [number, number][][] }[];
-  ladders: { x: number; z: number; y0: number; y1: number; w: number; bottom: XYZ; top: XYZ }[];
+  floors: Floor[];
+  ladders: { x: number; z: number; y0: number; y1: number; w: number; bottom: XYZ; top: XYZ; up: string; down: string }[];
   rails: [XYZ, XYZ][];
   obstacles: { y: number; x: number; z: number; r: number }[];
   parts: {
     wheel: { pos: XYZ; r: number };
     telegraph: { pos: XYZ; pitch: number }[];
+    binoculars: { pos: XYZ; yaw: number }[];
     voicepipe_bridge: XYZ;
     voicepipe_wheelhouse: XYZ;
   };
@@ -129,6 +131,8 @@ export class ShipModel {
   readonly wheel = new THREE.Group();
   readonly levers: [THREE.Group, THREE.Group] = [new THREE.Group(), new THREE.Group()];
   readonly crew = {} as Record<RoleId, THREE.Object3D>;
+  /** 左舷と右舷の双眼望遠鏡の筒 */
+  readonly binoculars: THREE.Group[] = [];
   readonly lamp = new THREE.PointLight(0xffc27a, 0, 7, 1.6);
   private meshes: { mesh: THREE.Mesh; names: string[]; ao?: THREE.Texture }[] = [];
   private cache = new Map<string, THREE.Material>();
@@ -184,11 +188,23 @@ export class ShipModel {
     m.levers[1].traverse((o) => {
       if (o instanceof THREE.Mesh) m.meshes.push({ mesh: o, names: [(o.material as THREE.Material).name] });
     });
+    const binocular = take('binocular');
+    layout.parts.binoculars.forEach((b, i) => {
+      const g = new THREE.Group();
+      g.position.set(...b.pos);
+      g.rotation.set(0, b.yaw, 0, 'YXZ');
+      const head = i ? binocular.clone() : binocular;
+      g.add(head);
+      if (i) head.traverse((o) => { if (o instanceof THREE.Mesh) m.meshes.push({ mesh: o, names: [(o.material as THREE.Material).name] }); });
+      m.binoculars.push(g);
+      m.group.add(g);
+    });
     m.group.add(m.wheel);
-    for (const role of ['captain', 'helmsman', 'telegraph'] as RoleId[]) {
+    for (const role of ['captain', 'helmsman', 'telegraph', 'lookout'] as RoleId[]) {
       const g = new THREE.Group();
       g.add(take(`crew_${role}`));
       g.position.set(...layout.stations[role].pos);
+      g.rotation.y = layout.stations[role].yaw;
       m.crew[role] = g;
       m.group.add(g);
     }

@@ -1,12 +1,14 @@
 import * as THREE from 'three';
 import { ShipAudio } from './audio/audio';
 import { BridgeCrew } from './bridgeCrew';
+import { Lookout } from './lookout';
 import { createSky, Environment, makeNoiseTexture } from './render/environment';
 import { DIAL_INFO, Instruments, telegraphAngle } from './render/instruments';
 import { Ocean } from './render/ocean';
 import { ShipModel, type XYZ } from './render/shipModel';
 import { loadSettings, saveSettings } from './settings';
 import { type RoleId, ROLES } from './sim/crew';
+import { floorAt, floorHeight } from './sim/floors';
 import { SEA_STATES, ShipMotion, WaveField } from './sim/waves';
 import { createMenu } from './ui/menu';
 import { Label, Panel } from './ui/panel';
@@ -73,7 +75,10 @@ export class App {
   private eye = 0;
   private floorY = 0;
   private climbing = false;
+  private climbed = false;
   private gaze: { kind: string; t: number } = { kind: '', t: 0 };
+  lookout!: Lookout;
+  private seaQuat = new THREE.Quaternion();
   private hintUntil = 0;
   onFrame: ((dt: number) => void) | null = null;
 
@@ -111,7 +116,6 @@ export class App {
     sc.far = 95;
     this.sun.shadow.bias = -0.0006;
     this.sun.shadow.normalBias = 0.02;
-    this.sun.target.position.set(0, 9, -25);
     this.scene.add(this.sun, this.sun.target, this.hemi);
 
     this.hands = new XRHands(this.renderer, this.rig, base);
@@ -168,7 +172,10 @@ export class App {
       // 一度に大きくは動かさない（手の見失いで飛ばされるのを防ぐ）
       this.rig.position.add(delta.clampLength(0, 0.12));
     }, () => { this.climbing = false; });
-    this.grabbables = [this.wheel, ...this.levers, rail];
+    this.lookout = new Lookout(this.crew, m, () => this.audio.click());
+    this.ocean.group.add(this.lookout.view.group);
+    this.scene.add(this.lookout.scope.group);
+    this.grabbables = [this.wheel, ...this.levers, ...this.lookout.binoculars, rail];
     this.applySettings('sea');
     this.applySettings('quality');
     this.goToStation('captain');
@@ -306,19 +313,9 @@ export class App {
 
   /** その場所に立てるか。艦の床の範囲と障害物で判定する */
   walkable(x: number, z: number, y: number): string | null {
-    const inPoly = (poly: [number, number][]) => {
-      let c = false;
-      for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
-        const [xi, zi] = poly[i];
-        const [xj, zj] = poly[j];
-        if (zi > z !== zj > z && x < ((xj - xi) * (z - zi)) / (zj - zi) + xi) c = !c;
-      }
-      return c;
-    };
     const l = this.model.layout;
     for (const o of l.obstacles) if (Math.abs(o.y - y) < 0.1 && Math.hypot(x - o.x, z - o.z) < o.r) return null;
-    for (const f of l.floors) if (Math.abs(f.y - y) < 0.1 && inPoly(f.poly) && !f.holes.some(inPoly)) return f.name;
-    return null;
+    return floorAt(l.floors, x, z, y)?.floor.name ?? null;
   }
 
   private aim(ray: THREE.Ray): Target | null {
@@ -330,6 +327,7 @@ export class App {
       if (r.id === this.crew.role) continue;
       const p = this.model.layout.stations[r.id].pos;
       if (Math.abs(p[1] - this.floorY) > 0.5) continue;
+      if (Math.hypot(p[0] - head.x, p[2] - head.z) > 6) continue;
       const d = Math.sqrt(ray.distanceSqToSegment(new THREE.Vector3(p[0], p[1] + 0.2, p[2]), new THREE.Vector3(p[0], p[1] + 1.65, p[2]), a));
       const t = a.sub(ray.origin).length();
       if (d < 0.27 && t < bestT) {
@@ -338,23 +336,37 @@ export class App {
       }
     }
     if (best) return best;
-    for (const y of new Set(this.model.layout.floors.map((f) => f.y))) {
-      const t = (y - ray.origin.y) / ray.direction.y;
-      if (!(t > 0) || ray.direction.y > 0 || t > 12 || t > bestT) continue;
-      const p = ray.at(t, new THREE.Vector3());
-      // 梯子のまわりを指すと、上の階・下の階へ移る
-      const lad = this.model.layout.ladders.find((d) => Math.hypot(p.x - d.x, p.z - (d.z - 0.35)) < 0.55 && Math.abs(head.x - d.x) < 6);
-      if (lad) {
-        const up = this.floorY < lad.top[1] - 0.5;
-        const go = new THREE.Vector3(...(up ? lad.top : lad.bottom));
+    const l = this.model.layout;
+    // 梯子を指すと、上の階・下の階へ移る
+    const on = new THREE.Vector3();
+    for (const d of l.ladders) {
+      const low = Math.abs(this.floorY - d.bottom[1]) < 0.6;
+      if (!low && Math.abs(this.floorY - d.top[1]) >= 0.6) continue;
+      const dist = Math.sqrt(ray.distanceSqToSegment(new THREE.Vector3(d.x, d.y0, d.z), new THREE.Vector3(d.x, d.y1, d.z), on));
+      const t = on.distanceTo(ray.origin);
+      if (dist < 0.35 && t < 8 && t < bestT && head.distanceTo(on) < 8) {
         bestT = t;
-        best = { kind: 'floor', at: new THREE.Vector3(p.x, this.floorY + 0.02, p.z), go, label: up ? '羅針艦橋へ上がる' : '操舵室へ下りる' };
-        continue;
+        const go = new THREE.Vector3(...(low ? d.top : d.bottom));
+        best = { kind: 'floor', at: new THREE.Vector3(d.x, this.floorY + 0.02, d.z), go, label: low ? d.up : d.down };
       }
-      const name = this.walkable(p.x, p.z, y);
-      if (name && Math.abs(y - this.floorY) < 0.5) {
+    }
+    if (best) return best;
+    for (const f of l.floors) {
+      // 甲板は傾いているので、当たった場所の高さで引き直す
+      let y = floorHeight(f, head.z);
+      let t = 0;
+      const p = new THREE.Vector3();
+      for (let i = 0; i < 3; i++) {
+        t = (y - ray.origin.y) / ray.direction.y;
+        if (!(t > 0)) break;
+        y = floorHeight(f, ray.at(t, p).z);
+      }
+      if (!(t > 0) || ray.direction.y > 0 || t > 20 || t > bestT) continue;
+      // 梯子なしで移れるのは、ひと続きの甲板の中だけ
+      if (Math.abs(y - this.floorY) > (f.curve ? 1.2 : 0.5)) continue;
+      if (this.walkable(p.x, p.z, y) === f.name) {
         bestT = t;
-        best = { kind: 'floor', at: p.clone().setY(y + 0.02), go: p, label: '' };
+        best = { kind: 'floor', at: p.clone().setY(y + 0.02), go: p.clone().setY(y), label: '' };
       }
     }
     return best;
@@ -625,6 +637,10 @@ export class App {
     }
     if (ok(h.x + dx, h.z)) this.rig.position.x += dx;
     if (ok(this.headPos().x, h.z + dz)) this.rig.position.z += dz;
+    // 舷弧のある甲板では、歩いた先の高さに合わせる
+    const at = this.headPos();
+    const floor = floorAt(this.model.layout.floors, at.x, at.z, this.floorY);
+    if (floor) this.floorY = floor.y;
   }
 
   /** 左スティックで歩き、右スティックで向きを 30 度ずつ変える */
@@ -647,25 +663,35 @@ export class App {
     }
   }
 
-  /** 梯子や手すりを離したら、近い床へ降ろす */
+  /** 梯子や手すりを離したら、近い床へ降ろす。ふだんは床の高さへなめらかに寄せる */
   private settle(dt: number): void {
-    if (this.climbing) return;
+    if (this.climbing) {
+      this.climbed = true;
+      return;
+    }
+    if (this.climbed) {
+      this.climbed = false;
+      this.land();
+    }
+    const d = this.floorY + this.eye - this.rig.position.y;
+    if (Math.abs(d) > 0.001) this.rig.position.y += d * (1 - Math.exp(-dt * 10));
+  }
+  private land(): void {
     const h = this.headPos();
     const feet = this.rig.position.y - this.eye;
-    if (Math.abs(feet - this.floorY) > 0.004) {
-      let near = this.floorY;
-      for (const f of this.model.layout.floors) if (Math.abs(f.y - feet) < Math.abs(near - feet)) near = f.y;
-      if (near !== this.floorY) {
-        this.floorY = near;
-        this.updateLamp();
-        if (!this.walkable(h.x, h.z, near)) {
-          const l = this.model.layout.ladders[0];
-          const go = new THREE.Vector3(...(near > l.y0 + 1 ? l.top : l.bottom));
-          this.blink(() => this.placeAt(go));
-        }
-      }
-      this.rig.position.y += (this.floorY + this.eye - this.rig.position.y) * (1 - Math.exp(-dt * 10));
+    const l = this.model.layout;
+    const here = floorAt(l.floors, h.x, h.z, feet, 1.3);
+    if (here) {
+      this.floorY = here.y;
+      this.updateLamp();
+      return;
     }
+    // 床の無いところで離したら、近い梯子の上か下へ降ろす
+    const ends = l.ladders.flatMap((d) => [d.bottom, d.top]);
+    const near = (p: XYZ) => Math.hypot(p[0] - h.x, p[2] - h.z) + Math.abs(p[1] - feet) * 2;
+    const go = new THREE.Vector3(...ends.reduce((a, b) => (near(b) < near(a) ? b : a)));
+    this.floorY = go.y;
+    this.blink(() => this.placeAt(go));
   }
 
   // --- 毎フレーム ---
@@ -687,8 +713,13 @@ export class App {
     this.settle(dt);
     this.showAim();
     this.updateWorld(dt);
+    this.lookout.update(dt, this.headPos(), this.seaQuat, this.waves, () => {
+      this.audio.bell(1, 1.6);
+      for (const h of this.hands.states) if (this.grabs.has(h.id)) h.pulse(0.8, 60);
+    });
     this.updateLabels(dt);
     this.updateFade(dt);
+    this.lookout.render(this.renderer, this.scene);
     this.renderer.render(this.scene, this.camera);
   }
 
@@ -713,6 +744,17 @@ export class App {
     this.sky.matrix.makeRotationFromQuaternion(q);
     this.sky.matrixWorldNeedsUpdate = true;
 
+    this.seaQuat.setFromRotationMatrix(this.seaMatrix);
+
+    // 影は見ている場所のまわりだけに落とす
+    const head = this.headPos();
+    const around = new THREE.Vector3(Math.round(head.x / 4) * 4, Math.round(this.floorY), Math.round(head.z / 8) * 8);
+    if (!around.equals(this.sun.target.position)) {
+      this.sun.target.position.copy(around);
+      this.sun.target.updateMatrixWorld();
+      this.shadowDir.set(0, 0, 0);
+    }
+
     const dir = this.env.sunDir.clone().applyQuaternion(q);
     if (dir.angleTo(this.shadowDir) > (this.settings.quality === 'beauty' ? 0.004 : 0.014) || !this.shadowDir.lengthSq()) {
       this.shadowDir.copy(dir);
@@ -730,8 +772,8 @@ export class App {
     // 見えない階の計器は描かない
     for (const d of this.instruments.dials) d.group.visible = d.y > this.floorY && d.y < this.floorY + 2.3;
 
-    const z = this.headPos().z;
-    const outside = this.floorY > 9 ? THREE.MathUtils.smoothstep(z, -24, -22.5) * 0.75 + 0.25 : 0;
+    const here = floorAt(this.model.layout.floors, head.x, head.z, this.floorY)?.floor;
+    const outside = here?.outdoor ? 1 : this.floorY > 9 ? THREE.MathUtils.smoothstep(head.z, -24, -22.5) * 0.75 + 0.25 : 0;
     this.audio.update((s.rpmPort + s.rpmStbd) / 2, Math.abs(s.u), SEA_STATES[this.settings.sea].wind, SEA_STATES[this.settings.sea].height, outside);
   }
 

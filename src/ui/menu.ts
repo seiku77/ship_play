@@ -18,7 +18,7 @@ export interface MenuHost {
 }
 
 const TABS = ['号令', '憑依', '海と空', '設定'] as const;
-const LATER = ['見張員', '機関科員', '缶員', '砲手', '装弾手', '魚雷員'];
+const LATER = ['機関科員', '缶員', '砲手', '装弾手', '魚雷員'];
 
 export function createMenu(h: MenuHost): PaintFn {
   let tab = 0;
@@ -81,15 +81,15 @@ export function createMenu(h: MenuHost): PaintFn {
       text('艦首', 34, 356, 26);
       text('羅針艦橋', 90, 324, 24);
       text('操舵室', 118, 354, 24);
-      const spot: Record<RoleId, [number, number]> = { captain: [240, 325], helmsman: [238, 356], telegraph: [276, 356] };
+      const spot: Record<RoleId, [number, number]> = { captain: [240, 325], helmsman: [238, 356], telegraph: [276, 356], lookout: [276, 325] };
       for (const r of ROLES) {
         g.fillStyle = crew.role === r.id ? '#f3b63f' : '#dfe6ea';
         g.beginPath();
         g.arc(...spot[r.id], 8, 0, 7);
         g.fill();
       }
-      ROLES.forEach((r, i) => add({ x: 24, y: 480 + i * 112, w: 852, h: 100, label: crew.role === r.id ? `${r.name}（憑依中）` : r.name, note: r.note, active: crew.role === r.id, on: () => h.possess(r.id) }));
-      LATER.forEach((n, i) => add({ x: 24 + (i % 3) * 286, y: 828 + Math.floor(i / 3) * 82, w: 276, h: 72, label: `${n}（準備中）`, size: 28, disabled: true, on: () => {} }));
+      ROLES.forEach((r, i) => add({ x: 24, y: 466 + i * 96, w: 852, h: 88, label: crew.role === r.id ? `${r.name}（憑依中）` : r.name, note: r.note, active: crew.role === r.id, on: () => h.possess(r.id) }));
+      LATER.forEach((n, i) => add({ x: 24 + (i % 3) * 286, y: 854 + Math.floor(i / 3) * 80, w: 276, h: 72, label: `${n}（準備中）`, size: 28, disabled: true, on: () => {} }));
       text('近くの乗組員は、指してトリガー（素手はつまむ）で憑依', 34, 206, 30);
       text('遠くの乗組員は、下の名前から選びます', 34, 248, 30);
     } else if (tab === 2) {

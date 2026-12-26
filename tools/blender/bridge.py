@@ -68,16 +68,18 @@ def voice_pipe(z, x, zp, y_top, y_from, lean=(0, 0.12)):
     lathe(z, "brass", (0, 0, 0), [(0.028, 0), (0.03, 0.05), (0.042, 0.1), (0.07, 0.14), (0.072, 0.145), (0.045, 0.11), (0.0, 0.08)], n=16, m=m)
 
 
-def binocular(z, x, zp, y, yaw):
-    """12cm 双眼望遠鏡"""
+def binocular_post(z, x, zp, y):
     lathe(z, "gray", (x, y, zp), [(0.2, 0), (0.2, 0.03), (0.07, 0.08), (0.055, 1.12), (0.1, 1.16), (0.1, 1.2), (0, 1.2)], n=16)
-    m = T(x, y + 1.36, zp) @ R("Y", yaw)
+
+
+def binocular_head(z):
+    """12cm 双眼望遠鏡の筒。原点は旋回軸、正面は -z"""
     for s in (-1, 1):
-        tube(z, "black_paint", (s * 0.095, 0, 0.12), (s * 0.095, 0.02, -0.38), 0.055, 0.082, n=16, m=m)
-        tube(z, "glass_dark", (s * 0.095, 0.02, -0.38), (s * 0.095, 0.02, -0.383), 0.07, n=16, m=m)
-        tube(z, "black_paint", (s * 0.045, 0.05, 0.1), (s * 0.04, 0.13, 0.27), 0.026, 0.02, n=10, m=m)
-        pipe(z, "black_paint", [(s * 0.15, -0.05, 0.0), (s * 0.26, -0.1, 0.18)], 0.014, n=6, m=m)
-    box(z, "black_paint", (0, -0.03, -0.05), (0.2, 0.12, 0.2), m)
+        tube(z, "black_paint", (s * 0.095, 0, 0.12), (s * 0.095, 0.02, -0.38), 0.055, 0.082, n=16)
+        tube(z, "glass_dark", (s * 0.095, 0.02, -0.38), (s * 0.095, 0.02, -0.383), 0.07, n=16)
+        tube(z, "black_paint", (s * 0.045, 0.05, 0.1), (s * 0.04, 0.13, 0.27), 0.026, 0.02, n=10)
+        pipe(z, "black_paint", [(s * 0.15, -0.05, 0.0), (s * 0.26, -0.1, 0.18)], 0.014, n=6)
+    box(z, "black_paint", (0, -0.03, -0.05), (0.2, 0.12, 0.2))
 
 
 def telephone(z, x, y, zp, yaw):
@@ -129,7 +131,8 @@ def compass_bridge(z, ext):
     LAYOUT["parts"]["voicepipe_bridge"] = [-0.54, f + 1.2, -28.1]
     voice_pipe(z, 2.7, -25.4, f + 1.25, f)
     for s in (-1, 1):
-        binocular(z, s * 2.12, -26.85, f, -s * 28)
+        binocular_post(z, s * 2.12, -26.85, f)
+        LAYOUT["parts"].setdefault("binoculars", []).append({"pos": [s * 2.12, round(f + 1.36, 3), -26.85], "yaw": round(math.radians(-s * 28), 4)})
         LAYOUT["obstacles"].append({"y": FB, "x": s * 2.12, "z": -26.85, "r": 0.22})
     telephone(z, -2.78, f + 1.0 - 0.18, -25.5, 90)
     telephone(z, 2.78, f + 1.0 - 0.18, -24.75, -90)
@@ -157,8 +160,10 @@ def compass_bridge(z, ext):
         box(z, "wood_dark", (x, f + 0.006, -26.14), (0.05, 0.012, 0.86))
     lamp(z, 0, CEIL_B - 0.1, -25.6)
     LAYOUT["stations"]["captain"] = {"pos": [0.42, FB, -26.25], "yaw": 0}
+    # 見張員は右舷の望遠鏡の後ろに立つ
+    LAYOUT["stations"]["lookout"] = {"pos": [1.9, FB, -26.45], "yaw": round(math.radians(-28), 4)}
     LAYOUT["floors"].append({"name": "羅針艦橋", "y": FB, "poly": inset(PLAN_B, 0.4), "holes": [[(1.75, -24.35), (2.95, -24.35), (2.95, -23.1), (1.75, -23.1)]]})
-    LAYOUT["floors"].append({"name": "信号所", "y": FB, "poly": inset(SIGNAL, 0.35), "holes": []})
+    LAYOUT["floors"].append({"name": "信号所", "y": FB, "poly": inset(SIGNAL, 0.35), "holes": [], "outdoor": True})
     LAYOUT["floors"].append({"name": "出入口", "y": FB, "poly": [(-1.05, -23.7), (-0.25, -23.7), (-0.25, -22.7), (-1.05, -22.7)], "holes": []})
 
 
@@ -217,7 +222,8 @@ def wheelhouse(z):
         tube(z, "black_paint", (0.25, f + q, -23.33), (0.36, f + q, -23.33), 0.02, n=8)
     ladder(z, "gray", 2.35, -23.42, FW, FB + 0.95, normal=(0, -1))
     LAYOUT["ladders"].append({"x": 2.35, "z": -23.42, "y0": FW, "y1": FB + 0.95, "w": 0.42,
-                              "bottom": [2.2, FW, -24.0], "top": [1.55, FB, -24.6]})
+                              "bottom": [2.2, FW, -24.0], "top": [1.55, FB, -24.6],
+                              "up": "羅針艦橋へ上がる", "down": "操舵室へ下りる"})
     lamp(z, 0, CEIL_W - 0.1, -25.6)
     LAYOUT["stations"]["helmsman"] = {"pos": [0, FW, -26.22], "yaw": 0}
     LAYOUT["stations"]["telegraph"] = {"pos": [1.3, FW, -26.42], "yaw": 0}
