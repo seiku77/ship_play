@@ -118,3 +118,11 @@ def telegraph(z):
 def lookout(z):
     # 望遠鏡（高さ 1.36m、0.45m 前方）の把手に手を置き、少しかがんで覗く
     person(z, False, [(-0.25, 1.25, -0.27), (0.25, 1.25, -0.27)], lean=0.04)
+
+
+def boiler(z):
+    person(z, False, [(-0.2, 1.05, -0.4), (0.22, 0.85, -0.1)], yaw=4, lean=0.03)
+
+
+def engine(z):
+    person(z, False, [(-0.3, 1.05, -0.45), (0.3, 1.05, -0.45)], lean=0.02)

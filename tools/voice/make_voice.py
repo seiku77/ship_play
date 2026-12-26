@@ -27,6 +27,9 @@ LINES = {
     "spd_flank": "サイダイ、センソーク", "spd_full": "ゼンシン、イッパーイ",
     "rudder_wrong": "カジガ、チガウゾ", "speed_wrong": "ソクリョクガ、チガウゾ", "hai": "ハイ",
     "take_command": "ソウカンヲ、ヒキツグ", "you_have": "ソウカン、オカエシシマス",
+    # 缶室と機関室
+    "steam_low": "ジョウキアツガ、サガッテイルゾ", "smoke_black": "コクエンガ、デテイルゾ", "safety": "アンゼンベンガ、フイタ",
+    "no_reply": "キカイシツ、オウトウハ、ドウシタ", "rpm_wrong": "カイテンガ、チガウゾ",
     # 見張りの報告
     "migi": "ミギ", "hidari": "ヒダリ", "shomen": "ショウメン",
     "see_buoy": "フヒョウ、ミユ", "see_boat": "ギョセン、ミユ", "see_wreck": "ヒョウリュウブツ、ミユ",

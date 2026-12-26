@@ -15,6 +15,7 @@ import bridge  # noqa: E402
 import crew  # noqa: E402
 import deck  # noqa: E402
 import exterior  # noqa: E402
+import machinery  # noqa: E402
 from kit import Zone  # noqa: E402
 
 FAST = "--fast" in sys.argv
@@ -69,14 +70,16 @@ def main():
     exterior.build(ext, thin, decals)
     bridge.build(ext, inn, thin)
     deck.build()
-    obs = [z.build() for z in (ext, inn, thin, decals)]
+    boiler, engine = Zone("boiler"), Zone("engine")
+    machinery.build(boiler, engine, ext, thin)
+    obs = [z.build() for z in (ext, inn, thin, decals, boiler, engine)]
     obs[3].hide_render = True  # 外板に密着しているので、AO に影を落とさせない
 
     parts = bridge.LAYOUT["parts"]
     movers = []
     for name, fn in (("wheel", bridge.wheel), ("lever", bridge.lever), ("crew_captain", crew.captain),
                      ("crew_helmsman", crew.helmsman), ("crew_telegraph", crew.telegraph),
-                     ("crew_lookout", crew.lookout), ("binocular", bridge.binocular_head)):
+                     ("crew_lookout", crew.lookout), ("binocular", bridge.binocular_head), ("crew_boiler", crew.boiler), ("crew_engine", crew.engine)):
         z = Zone(name)
         fn(z)
         ob = z.build()
@@ -90,6 +93,8 @@ def main():
     if "--no-bake" not in sys.argv:
         bake_ao(obs[0], 1024 if FAST else 2048, 6.0, 16 if FAST else 48)
         bake_ao(obs[1], 1024 if FAST else 2048, 1.6, 24 if FAST else 96)
+        for o in obs[4:]:
+            bake_ao(o, 1024, 1.6, 24 if FAST else 64)
 
     select(obs + movers)
     bpy.ops.export_scene.gltf(
@@ -97,7 +102,7 @@ def main():
         export_yup=True, export_apply=False, export_materials="EXPORT", export_animations=False,
         export_normals=True, export_texcoords=True,
     )
-    for n in ("ext", "int"):
+    for n in ("ext", "int", "boiler", "engine"):
         png = os.path.join(OUT, n + "_ao.png")
         if os.path.exists(png):
             subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", png, "-pix_fmt", "yuv420p", "-quality", "90", png[:-3] + "webp"], check=True)

@@ -1,6 +1,7 @@
 import type { ShipAudio } from './audio/audio';
 import { telegraphAngle } from './render/instruments';
 import { DEG, KNOT } from './sim/constants';
+import { burnersFor, Machinery, steamDemand } from './sim/machinery';
 import { type Contact, contactRange, Contacts, relativeBearing, reportSpeech } from './sim/contacts';
 import { CaptainAI, heading3, helmOrderSpeech, HelmsmanAI, type RoleId, ROLES, type Speech, speedOrderSpeech } from './sim/crew';
 import { type HelmOrder, SPEED_ORDERS, type SpeedOrder, speedOrder } from './sim/orders';
@@ -17,6 +18,12 @@ export class BridgeCrew {
   readonly reply: [number, number] = [telegraphAngle(6), telegraphAngle(6)];
   caption: { text: string; who: string; until: number } | null = null;
   readonly contacts = new Contacts();
+  readonly machinery = new Machinery(this.ship);
+  /** 機関室へ届いた速力（左右）。SPEED_ORDERS の番号 */
+  readonly engineOrder: [number, number] = [6, 6];
+  private engineAt: [number, number] = [6, 6];
+  private trouble = { steam: 0, smoke: 0, reply: 0, rpm: 0 };
+  private safety = false;
   /** AI の見張員が、次に報告するまでの時間 */
   private spot: { id: number; t: number } | null = null;
   private helmsman = new HelmsmanAI();
@@ -78,15 +85,51 @@ export class BridgeCrew {
   /** 把手が動いた。止まってから機関室が応答し、回転数が変わり始める */
   telegraphMoved(side: 0 | 1, i: number): void {
     this.audio.bell(1);
+    this.engineOrder[side] = i;
     const token = ++this.acks[side];
     this.after(1.8, () => {
-      if (token !== this.acks[side]) return;
-      this.reply[side] = telegraphAngle(i);
-      this.audio.bell(2, 1.25);
-      const rpm = SPEED_ORDERS[i].rpm;
-      if (side === 0) this.ship.rpmOrderPort = rpm;
-      else this.ship.rpmOrderStbd = rpm;
+      // 機関科員が本人なら、応答も弁の操作も本人がする
+      if (token !== this.acks[side] || this.role === 'engine') return;
+      this.answer(side, i);
     });
+  }
+  /** 機関室の応答器を回した。艦橋の応答針が動く */
+  answer(side: 0 | 1, i: number): void {
+    this.engineAt[side] = i;
+    this.reply[side] = telegraphAngle(i);
+    this.audio.bell(2, 1.25);
+  }
+  /** 機関室の応答器がいま指している号令 */
+  answered(side: 0 | 1): number {
+    return this.engineAt[side];
+  }
+
+  private stepMachinery(dt: number): void {
+    const m = this.machinery;
+    const s = this.ship;
+    // AI は応答した号令に合わせて弁を回す
+    if (this.role !== 'engine') m.runEngine(this.engineAt, dt);
+    if (this.role !== 'boiler') m.runBoiler(this.engineOrder, s, dt);
+    m.step(dt, s);
+    if (m.blowing && !this.safety) this.say({ who: 'engine', text: '安全弁が吹いた', voice: ['safety'] });
+    this.safety = m.blowing;
+
+    // 本人の持ち場の不具合は、しばらく続くと注意される
+    const t = this.trouble;
+    const nag = (key: keyof typeof t, bad: boolean, after: number, speech: Speech) => {
+      t[key] = bad ? t[key] + dt : Math.min(0, t[key] + dt);
+      if (t[key] < after) return;
+      t[key] = -12;
+      this.say(speech);
+    };
+    const stoker = this.role === 'boiler';
+    nag('steam', stoker && m.pressure < 27, 8, { who: 'engine', text: '蒸気圧が下がっているぞ', voice: ['steam_low'] });
+    nag('smoke', stoker && m.smoke > 0.1, 6, { who: 'captain', text: '黒煙が出ているぞ', voice: ['smoke_black'] });
+    const engineer = this.role === 'engine';
+    const late = engineer && ([0, 1] as const).some((k) => this.engineAt[k] !== this.engineOrder[k]);
+    nag('reply', late, 8, { who: 'captain', text: '機械室、応答はどうした', voice: ['no_reply'] });
+    const off = engineer && ([0, 1] as const).some((k) => Math.abs(m.rpm(k) - SPEED_ORDERS[this.engineOrder[k]].rpm) > 18);
+    nag('rpm', off && !late, 20, { who: 'captain', text: '回転が違うぞ', voice: ['rpm_wrong'] });
   }
 
   /** 見張りの報告。by が 'you' なら憑依中の本人が見つけた */
@@ -152,6 +195,7 @@ export class BridgeCrew {
         speed: (o, rep) => (!rep || this.role === 'telegraph') && this.orderSpeed(o, rep),
       });
     }
+    this.stepMachinery(dt);
     stepShip(s, dt);
     this.stepLookout(dt);
     if (this.caption && this.caption.until < this.time) this.caption = null;
@@ -178,6 +222,33 @@ export class BridgeCrew {
     if (this.role === 'telegraph') {
       const ok = this.levers.every((l) => SPEED_ORDERS[l.index] === this.speed);
       return ok ? `${this.speed.label}を保つ` : `両方の把手を「${this.speed.label}」へ回す`;
+    }
+    if (this.role === 'engine') {
+      for (const k of [0, 1] as const) {
+        const want = SPEED_ORDERS[this.engineOrder[k]];
+        const side = k ? '右舷' : '左舷';
+        if (this.engineAt[k] !== this.engineOrder[k]) return `号令「${want.label}」。${side}の応答器を同じ位置へ回す`;
+      }
+      for (const k of [0, 1] as const) {
+        const want = SPEED_ORDERS[this.engineOrder[k]].rpm;
+        const now = Math.round(this.machinery.rpm(k));
+        const side = k ? '右舷' : '左舷';
+        if (Math.abs(want - now) <= 8) continue;
+        const v = this.machinery.valves[k];
+        const act = want >= 0 ? (v.astern > 0.01 ? '後進弁を閉める' : want > now ? '前進弁を開ける' : '前進弁を絞る') : (v.ahead > 0.01 ? '前進弁を閉める' : want < now ? '後進弁を開ける' : '後進弁を絞る');
+        return `${side}の${act}。回転 ${Math.abs(want)}へ（いま${Math.abs(now)}）`;
+      }
+      return `回転を保つ（左${Math.abs(Math.round(this.machinery.rpm(0)))}・右${Math.abs(Math.round(this.machinery.rpm(1)))}）`;
+    }
+    if (this.role === 'boiler') {
+      const m = this.machinery;
+      const next = (k: 0 | 1) => SPEED_ORDERS[this.engineOrder[k]].rpm;
+      const want = burnersFor(Math.max(steamDemand(s.rpmPort, s.rpmStbd), steamDemand(next(0), next(1))) + (30 - m.pressure) * 0.04);
+      const head = `蒸気${m.pressure.toFixed(0)}　噴燃器${m.lit}本`;
+      if (want !== m.lit) return `${head}。${want}本に${want > m.lit ? '増やす' : '減らす'}`;
+      if (m.smoke > 0) return `${head}。黒煙。送風を強める`;
+      if (m.smoke < 0) return `${head}。白煙。送風を絞る`;
+      return `${head}。このまま保つ`;
     }
     if (this.role === 'lookout') {
       const c = this.contacts.list.find((x) => !x.reported);

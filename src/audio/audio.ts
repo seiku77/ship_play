@@ -12,6 +12,10 @@ export class ShipAudio {
   private engine!: GainNode;
   private engineOsc: OscillatorNode[] = [];
   private queueEnd: Partial<Record<RoleId, number>> = {};
+  private furnace!: GainNode;
+  private hiss!: GainNode;
+  private whine!: GainNode;
+  private whineOsc!: OscillatorNode;
   volume = 0.8;
   voiceOn = true;
 
@@ -48,6 +52,14 @@ export class ShipAudio {
     const w = loop('bandpass', 420, 1.4);
     this.wind = w.g;
     this.windF = w.f;
+    this.furnace = loop('lowpass', 260, 0.9).g;
+    this.hiss = loop('highpass', 2600, 0.7).g;
+    this.whineOsc = ctx.createOscillator();
+    this.whineOsc.type = 'triangle';
+    this.whine = ctx.createGain();
+    this.whine.gain.value = 0;
+    this.whineOsc.connect(this.whine).connect(this.master);
+    this.whineOsc.start();
     this.engine = ctx.createGain();
     this.engine.gain.value = 0;
     const lp = ctx.createBiquadFilter();
@@ -95,10 +107,20 @@ export class ShipAudio {
     this.engineOsc.forEach((o, i) => o.frequency.setTargetAtTime((22 + 46 * r) * [1, 2.01, 3.98][i], t, 0.5));
   }
 
+  /** 缶室の送風と炎、機関室のタービン、安全弁の音 */
+  machinery(zone: 'deck' | 'boiler' | 'engine', fan: number, fire: number, load: number, blowing: boolean): void {
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime;
+    this.furnace.gain.setTargetAtTime(zone === 'boiler' ? 0.06 + 0.22 * fan + 0.14 * fire : 0, t, 0.3);
+    this.hiss.gain.setTargetAtTime(blowing ? (zone === 'deck' ? 0.14 : 0.07) : 0, t, 0.2);
+    this.whine.gain.setTargetAtTime(zone === 'engine' ? 0.006 + 0.03 * load : 0, t, 0.4);
+    this.whineOsc.frequency.setTargetAtTime(180 + 900 * load, t, 0.6);
+  }
+
   /** 声の高さを役ごとに少し変える */
   say(s: Speech): number {
     if (!this.ctx || !this.voice || !this.voiceOn) return 0;
-    const rate = { captain: 0.93, helmsman: 1.05, telegraph: 1.0, lookout: 1.1 }[s.who];
+    const rate = { captain: 0.93, helmsman: 1.05, telegraph: 1.0, lookout: 1.1, engine: 0.9, boiler: 1.08 }[s.who];
     let t = Math.max(this.ctx.currentTime + 0.02, this.queueEnd[s.who] ?? 0);
     const t0 = t;
     for (const key of s.voice) {

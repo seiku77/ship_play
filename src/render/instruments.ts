@@ -16,6 +16,11 @@ export const DIAL_INFO: Record<string, DialInfo> = {
   clino: { title: '傾斜計', note: '艦の横の傾き' },
   telegraph_port: { title: '速力通信器（左舷機）', note: '機関室へ速力を伝える。把手を号令の位置へ回す' },
   telegraph_stbd: { title: '速力通信器（右舷機）', note: '機関室へ速力を伝える。把手を号令の位置へ回す' },
+  order_port: { title: '応答器（左舷機）', note: '赤い針が艦橋の号令。把手を同じ位置へ回して応答する' },
+  order_stbd: { title: '応答器（右舷機）', note: '赤い針が艦橋の号令。把手を同じ位置へ回して応答する' },
+  steam: { title: '蒸気圧力計', note: '缶の蒸気の圧力。定格は 30。下がると回転が伸びず、上がりすぎると安全弁が吹く' },
+  fan: { title: '送風圧力計', note: '火炉へ送る空気の強さ。噴燃器の本数に合わせる' },
+  oil: { title: '噴燃器の本数', note: '火を点けている噴燃器の数。多いほど蒸気を多く作る' },
 };
 
 export const TELEGRAPH_STEP = 22 * DEG;
@@ -148,6 +153,8 @@ const FACES: Record<string, Draw> = {
   rpm_port: gauge('左舷 回転', 400, 100, 20, -A, A, 200), rpm_stbd: gauge('右舷 回転', 400, 100, 20, -A, A, 200),
   log: gauge('速力 節', 40, 10, 2, -A, A), clock: clockFace, clino: clinoFace,
   telegraph_port: telegraphFace('左舷機'), telegraph_stbd: telegraphFace('右舷機'),
+  order_port: telegraphFace('左舷機'), order_stbd: telegraphFace('右舷機'),
+  steam: gauge('蒸気 kg/cm²', 40, 10, 2, -A, A), fan: gauge('送風', 10, 2, 1, -A, A), oil: gauge('噴燃器', 8, 1, 1, -A, A),
 };
 
 function needleGeo(len: number, w: number, tail = 0.18): THREE.BufferGeometry {
@@ -202,6 +209,9 @@ export class Instruments {
         } else if (d.kind.startsWith('telegraph')) {
           // 機関室からの応答針
           add(needleGeo(r * 0.5, r * 0.03), red, 0.004, `reply_${d.kind.slice(10)}`);
+        } else if (d.kind.startsWith('order')) {
+          // 艦橋から届いた号令の針。把手に隠れないよう長くする
+          add(needleGeo(r * 0.62, r * 0.045), red, 0.004, d.kind);
         } else add(needleGeo(r * (d.kind === 'clino' ? 0.8 : 0.78), r * 0.035), d.kind === 'rudder' ? red : ink, 0.004, d.kind);
       }
       this.dials.push({ kind: d.kind, group: g, size: d.size, y: d.pos[1] });
@@ -212,7 +222,7 @@ export class Instruments {
     for (const m of this.mats) m.emissiveIntensity = night * 0.32;
   }
 
-  update(s: ShipState, roll: number, hour: number, reply: [number, number]): void {
+  update(s: ShipState, roll: number, hour: number, reply: [number, number], plant: { pressure: number; fan: number; lit: number; order: [number, number] }): void {
     const span = 2 * A;
     const clampRpm = (v: number) => -(-A + ((Math.max(-200, Math.min(400, v)) + 200) / 600) * span);
     for (const { kind, obj } of this.needles) {
@@ -228,6 +238,11 @@ export class Instruments {
       else if (kind === 'clino') a = Math.PI + roll * 1.6;
       else if (kind === 'reply_port') a = -reply[0];
       else if (kind === 'reply_stbd') a = -reply[1];
+      else if (kind === 'order_port') a = -telegraphAngle(plant.order[0]);
+      else if (kind === 'order_stbd') a = -telegraphAngle(plant.order[1]);
+      else if (kind === 'steam') a = -(-A + (plant.pressure / 40) * span);
+      else if (kind === 'fan') a = -(-A + plant.fan * span);
+      else if (kind === 'oil') a = -(-A + (plant.lit / 8) * span);
       obj.rotation.z = a;
     }
   }

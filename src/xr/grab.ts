@@ -25,7 +25,10 @@ export class WheelGrab implements Grabbable {
   /** 舵輪の角度。右回し（面舵）が正 */
   angle = 0;
 
-  constructor(private obj: THREE.Object3D, private radius: number, private onClick: () => void) {}
+  constructor(
+    private obj: THREE.Object3D, private radius: number, private onClick: () => void,
+    private min = -SHIP.rudderMax * WHEEL_RATIO, private max = SHIP.rudderMax * WHEEL_RATIO,
+  ) {}
 
   get held(): boolean {
     return this.last.size > 0;
@@ -62,9 +65,8 @@ export class WheelGrab implements Grabbable {
     if (d > Math.PI) d -= 2 * Math.PI;
     if (d < -Math.PI) d += 2 * Math.PI;
     this.last.set(h.id, a);
-    const max = SHIP.rudderMax * WHEEL_RATIO;
     // 両手で握っているときは平均の動きにする
-    this.angle = THREE.MathUtils.clamp(this.angle + d / this.last.size, -max, max);
+    this.angle = THREE.MathUtils.clamp(this.angle + d / this.last.size, this.min, this.max);
     const notch = Math.round(this.angle / (15 * DEG));
     if (notch !== this.clickAt) {
       this.clickAt = notch;
@@ -223,4 +225,23 @@ export class BinocularGrab implements Grabbable {
   end(h: HandState): void {
     this.last.delete(h.id);
   }
+}
+
+/** 噴燃器のコック。握るたびに開け閉めする */
+export class CockGrab implements Grabbable {
+  constructor(private pos: THREE.Vector3, private onToggle: () => void) {}
+  reach(p: THREE.Vector3): number | null {
+    const d = this.pos.distanceTo(p);
+    return d < 0.14 ? d : null;
+  }
+  project(ray: THREE.Ray, out: THREE.Vector3): THREE.Vector3 | null {
+    return ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 0, 1), -this.pos.z), out);
+  }
+  start(): void {
+    this.onToggle();
+  }
+  move(): boolean {
+    return true;
+  }
+  end(): void {}
 }

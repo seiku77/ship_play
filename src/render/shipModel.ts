@@ -17,6 +17,10 @@ export interface Layout {
     binoculars: { pos: XYZ; yaw: number }[];
     voicepipe_bridge: XYZ;
     voicepipe_wheelhouse: XYZ;
+    burners: XYZ[];
+    fan: { pos: XYZ; r: number };
+    valves: { pos: XYZ; r: number; id: string }[];
+    responders: { pos: XYZ; pitch: number }[];
   };
   lamps: XYZ[];
 }
@@ -125,9 +129,14 @@ function decalMaterial(mesh: THREE.Mesh, name: string): THREE.Material {
 }
 
 export type Quality = 'smooth' | 'beauty';
+/** 一度に描く範囲。甲板より下の部屋は、入っているときだけ描く */
+export type Zone = 'deck' | 'boiler' | 'engine';
 
 export class ShipModel {
   readonly group = new THREE.Group();
+  readonly zones: Record<Zone, THREE.Group> = { deck: new THREE.Group(), boiler: new THREE.Group(), engine: new THREE.Group() };
+  /** 応答器などに複製して使う把手の原型 */
+  lever!: THREE.Object3D;
   readonly wheel = new THREE.Group();
   readonly levers: [THREE.Group, THREE.Group] = [new THREE.Group(), new THREE.Group()];
   readonly crew = {} as Record<RoleId, THREE.Object3D>;
@@ -142,18 +151,19 @@ export class ShipModel {
 
   static async load(base: string, onProgress: (f: number) => void): Promise<ShipModel> {
     const tl = new THREE.TextureLoader();
-    const [layout, gltf, extAo, intAo] = await Promise.all([
+    const [layout, gltf, extAo, intAo, boilerAo, engineAo] = await Promise.all([
       fetch(`${base}models/layout.json`).then((r) => r.json() as Promise<Layout>),
       new GLTFLoader().loadAsync(`${base}models/yukikaze.glb`, (e) => e.total && onProgress(e.loaded / e.total)),
       tl.loadAsync(`${base}models/ext_ao.webp`), tl.loadAsync(`${base}models/int_ao.webp`),
+      tl.loadAsync(`${base}models/boiler_ao.webp`), tl.loadAsync(`${base}models/engine_ao.webp`),
     ]);
     const m = new ShipModel(layout);
-    for (const t of [extAo, intAo]) {
+    for (const t of [extAo, intAo, boilerAo, engineAo]) {
       t.flipY = false;
       t.channel = 1;
       t.anisotropy = 2;
     }
-    const ao: Record<string, THREE.Texture> = { ext: extAo, int: intAo };
+    const ao: Record<string, THREE.Texture> = { ext: extAo, int: intAo, boiler: boilerAo, engine: engineAo };
     // 材質ごとに分かれて読み込まれるので、名前と AO を覚えておき、画質に応じて貼り替える
     const take = (name: string) => {
       const src = gltf.scene.getObjectByName(name)!;
@@ -172,22 +182,26 @@ export class ShipModel {
       });
       return src;
     };
-    m.group.add(take('ext'), take('int'), take('thin'), take('decals'));
+    const { deck, boiler, engine } = m.zones;
+    m.group.add(deck, boiler, engine);
+    boiler.visible = engine.visible = false;
+    deck.add(take('ext'), take('int'), take('thin'), take('decals'));
+    boiler.add(take('boiler'));
+    engine.add(take('engine'));
     m.wheel.position.set(...layout.parts.wheel.pos);
     m.wheel.add(take('wheel'));
     const lever = take('lever');
+    m.lever = lever.clone();
     layout.parts.telegraph.forEach((t, i) => {
       const g = new THREE.Group();
       g.position.set(...t.pos);
       g.rotation.x = -t.pitch * THREE.MathUtils.DEG2RAD;
       m.levers[i].add(i ? lever.clone() : lever);
       g.add(m.levers[i]);
-      m.group.add(g);
+      deck.add(g);
     });
     // 複製した把手も貼り替えの対象に入れる
-    m.levers[1].traverse((o) => {
-      if (o instanceof THREE.Mesh) m.meshes.push({ mesh: o, names: [(o.material as THREE.Material).name] });
-    });
+    m.register(m.levers[1]);
     const binocular = take('binocular');
     layout.parts.binoculars.forEach((b, i) => {
       const g = new THREE.Group();
@@ -195,21 +209,26 @@ export class ShipModel {
       g.rotation.set(0, b.yaw, 0, 'YXZ');
       const head = i ? binocular.clone() : binocular;
       g.add(head);
-      if (i) head.traverse((o) => { if (o instanceof THREE.Mesh) m.meshes.push({ mesh: o, names: [(o.material as THREE.Material).name] }); });
+      if (i) m.register(head);
       m.binoculars.push(g);
-      m.group.add(g);
+      deck.add(g);
     });
-    m.group.add(m.wheel);
-    for (const role of ['captain', 'helmsman', 'telegraph', 'lookout'] as RoleId[]) {
+    deck.add(m.wheel);
+    for (const role of ['captain', 'helmsman', 'telegraph', 'lookout', 'engine', 'boiler'] as RoleId[]) {
       const g = new THREE.Group();
       g.add(take(`crew_${role}`));
       g.position.set(...layout.stations[role].pos);
       g.rotation.y = layout.stations[role].yaw;
       m.crew[role] = g;
-      m.group.add(g);
+      (role === 'engine' ? engine : role === 'boiler' ? boiler : deck).add(g);
     }
     m.group.add(m.lamp);
     return m;
+  }
+
+  /** 複製した部品を、画質に応じた塗装の貼り替え対象に入れる */
+  register(obj: THREE.Object3D): void {
+    obj.traverse((o) => { if (o instanceof THREE.Mesh) this.meshes.push({ mesh: o, names: [(o.material as THREE.Material).name] }); });
   }
 
   setQuality(q: Quality): void {
@@ -234,10 +253,11 @@ export class ShipModel {
     }
   }
 
-  setLamp(on: number, at: XYZ): void {
+  /** strength は灯りの明るさ、night は灯火の見た目 */
+  setLamp(on: number, at: XYZ, strength = on * 0.55): void {
     this.lamp.position.set(at[0], at[1] - 0.1, at[2]);
-    // 夜間は外が見えるよう、灯りを絞る
-    this.lamp.intensity = on * 0.55;
+    // 夜間は外が見えるよう、艦橋の灯りは絞る
+    this.lamp.intensity = strength;
     for (const [k, m] of this.cache) {
       if (k.includes('/lamp/')) (m as THREE.MeshLambertMaterial).emissiveIntensity = 0.15 + on * 0.7;
     }

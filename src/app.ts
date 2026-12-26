@@ -2,14 +2,17 @@ import * as THREE from 'three';
 import { ShipAudio } from './audio/audio';
 import { BridgeCrew } from './bridgeCrew';
 import { Lookout } from './lookout';
+import { MachineryRoom } from './machineryRoom';
 import { createSky, Environment, makeNoiseTexture } from './render/environment';
 import { DIAL_INFO, Instruments, telegraphAngle } from './render/instruments';
 import { Ocean } from './render/ocean';
-import { ShipModel, type XYZ } from './render/shipModel';
+import { ShipModel, type XYZ, type Zone } from './render/shipModel';
+import { FunnelSmoke } from './render/smoke';
 import { loadSettings, saveSettings } from './settings';
 import { type RoleId, ROLES } from './sim/crew';
 import { floorAt, floorHeight } from './sim/floors';
 import { SEA_STATES, ShipMotion, WaveField } from './sim/waves';
+import { DEG } from './sim/constants';
 import { createMenu } from './ui/menu';
 import { Label, Panel } from './ui/panel';
 import { type Grabbable, LeverGrab, RailGrab, WheelGrab } from './xr/grab';
@@ -79,6 +82,11 @@ export class App {
   private gaze: { kind: string; t: number } = { kind: '', t: 0 };
   lookout!: Lookout;
   private seaQuat = new THREE.Quaternion();
+  zone: Zone = 'deck';
+  room!: MachineryRoom;
+  /** 煙突の上端（外形の寸法から） */
+  private smoke = new FunnelSmoke([new THREE.Vector3(0, 13.8, -9.45), new THREE.Vector3(0, 12.8, 9.65)]);
+  private wind = new THREE.Vector3();
   private hintUntil = 0;
   onFrame: ((dt: number) => void) | null = null;
 
@@ -175,7 +183,12 @@ export class App {
     this.lookout = new Lookout(this.crew, m, () => this.audio.click());
     this.ocean.group.add(this.lookout.view.group);
     this.scene.add(this.lookout.scope.group);
-    this.grabbables = [this.wheel, ...this.levers, ...this.lookout.binoculars, rail];
+    this.room = new MachineryRoom(this.crew, m, { click: (g, k) => {
+      this.audio.click(1.1);
+      this.pulse(g, k, 30);
+    } });
+    this.scene.add(this.smoke.group);
+    this.grabbables = [this.wheel, ...this.levers, ...this.lookout.binoculars, ...this.room.grabbables, rail];
     this.applySettings('sea');
     this.applySettings('quality');
     this.goToStation('captain');
@@ -264,11 +277,31 @@ export class App {
     this.hemi.groundColor.copy(this.hemi.color).multiplyScalar(0.62);
     this.hemi.intensity = e.ambient * 2.5;
     this.instruments.setGlow(e.night);
+    if (this.zone !== 'deck') {
+      // 下の部屋は日が差さず、電灯だけで照らす
+      this.sun.intensity = 0;
+      this.hemi.color.set(0xffe8c4);
+      this.hemi.groundColor.set(0x8a7a60);
+      this.hemi.intensity = 3.0;
+      this.instruments.setGlow(0.4);
+    }
     this.updateLamp();
   }
   private updateLamp(): void {
-    const lamps = this.model.layout.lamps;
-    this.model.setLamp(this.env.night, lamps.reduce((a, b) => (Math.abs(b[1] - this.floorY - 2) < Math.abs(a[1] - this.floorY - 2) ? b : a)));
+    const at = this.headPos();
+    at.y = this.floorY + 2;
+    const d = (p: XYZ) => at.distanceTo(new THREE.Vector3(...p));
+    const lamp = this.model.layout.lamps.reduce((a, b) => (d(b) < d(a) ? b : a));
+    if (this.zone === 'deck') this.model.setLamp(this.env.night, lamp);
+    else this.model.setLamp(1, lamp, 6);
+  }
+  private updateZone(): void {
+    const zone: Zone = this.floorY > 0 ? 'deck' : this.headPos().z > 6 ? 'engine' : 'boiler';
+    if (zone === this.zone) return;
+    this.zone = zone;
+    for (const [name, g] of Object.entries(this.model.zones)) g.visible = name === zone;
+    this.ocean.group.visible = this.sky.visible = this.smoke.group.visible = zone === 'deck';
+    this.refreshEnv();
   }
 
   // --- 移動と憑依 ---
@@ -697,6 +730,7 @@ export class App {
   // --- 毎フレーム ---
 
   private frame(dt: number): void {
+    this.updateZone();
     this.onFrame?.(dt);
     this.hands.update(dt);
     this.acc += dt;
@@ -768,13 +802,22 @@ export class App {
       const o = m.levers[i];
       o.rotation.z += (-telegraphAngle(l.index) - o.rotation.z) * (1 - Math.exp(-dt * 12));
     });
-    this.instruments.update(s, this.motion.roll * k, this.settings.hour, this.crew.reply);
+    const plant = this.crew.machinery;
+    this.instruments.update(s, this.motion.roll * k, this.settings.hour, this.crew.reply, { pressure: plant.pressure, fan: plant.fan, lit: plant.lit, order: this.crew.engineOrder });
+    this.room.update(dt, this.zone === 'boiler');
+    if (this.zone === 'deck') {
+      const w = SEA_STATES[this.settings.sea].wind;
+      const to = (this.settings.windFrom + 180) * DEG;
+      this.wind.set(Math.sin(to) * w - Math.sin(s.heading) * s.u, 0, -Math.cos(to) * w + Math.cos(s.heading) * s.u).applyQuaternion(this.seaQuat);
+      this.smoke.update(dt, this.wind, plant.smoke, THREE.MathUtils.clamp(1 - this.env.night, 0, 1));
+    }
     // 見えない階の計器は描かない
     for (const d of this.instruments.dials) d.group.visible = d.y > this.floorY && d.y < this.floorY + 2.3;
 
     const here = floorAt(this.model.layout.floors, head.x, head.z, this.floorY)?.floor;
     const outside = here?.outdoor ? 1 : this.floorY > 9 ? THREE.MathUtils.smoothstep(head.z, -24, -22.5) * 0.75 + 0.25 : 0;
     this.audio.update((s.rpmPort + s.rpmStbd) / 2, Math.abs(s.u), SEA_STATES[this.settings.sea].wind, SEA_STATES[this.settings.sea].height, outside);
+    this.audio.machinery(this.zone, plant.fan, plant.lit / 8, Math.abs(s.rpmPort + s.rpmStbd) / 760, plant.blowing);
   }
 
   private panelTimer = 0;
